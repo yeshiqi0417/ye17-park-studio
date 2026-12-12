@@ -77,7 +77,17 @@ def test_v050_autopilot_from_video_end_to_end(tmp_path: Path, monkeypatch) -> No
     # 缺文件应返回 400
     assert client.post("/api/autopilot/from-video", json={"video_path": str(tmp_path / "missing.mp4")}).status_code == 400
 
+    from park_studio import platforms
+    monkeypatch.setattr(platforms, "get_platform_status_map", lambda conn: {
+        pid: {"disabled": pid not in ("douyin", "youtube")} for pid in platforms.PLAT_ORDER
+    })
     raw_mp4 = tmp_path / "raw_talk.mp4"
+    fake_covers = {}
+    for ratio in ("cover_v", "cover_h", "cover_169"):
+        cover = tmp_path / (ratio + ".png")
+        cover.write_bytes(b"mock-cover")
+        fake_covers[ratio] = str(cover)
+    monkeypatch.setattr(cutter, "probe_video", lambda _p: {"duration": 3, "width": 320, "height": 240, "fps": 30})
     raw_mp4.write_bytes(b"ftypmp42moov0000mdat0000")
 
     monkeypatch.setattr(
@@ -102,7 +112,7 @@ def test_v050_autopilot_from_video_end_to_end(tmp_path: Path, monkeypatch) -> No
     monkeypatch.setattr(
         covers,
         "generate_episode_covers",
-        lambda conn, ep_id, **kw: {"ok": True, "covers": {"cover_v": "", "cover_h": "", "cover_169": ""}, "episode": publisher.get_episode(conn, ep_id)},
+        lambda conn, ep_id, **kw: {"ok": True, "covers": fake_covers, "episode": publisher.get_episode(conn, ep_id)},
     )
     monkeypatch.setattr(
         ai,

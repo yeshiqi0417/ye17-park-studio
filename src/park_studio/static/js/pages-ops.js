@@ -4,7 +4,10 @@
   const PS = window.PS;
 
   const STATE_META = {
-    published:     { label: '已发 · 已取链', cls: 'good' },
+    uncertain: { label: '状态未知 · 先核实', cls: 'warn' },
+    submitting: { label: '提交中 · 请勿重复', cls: 'wait' },
+    skipped: {label:'已跳过',cls:''},
+    published:     { label: '已记录发布', cls: 'good' },
     scheduled:     { label: '已定时', cls: 'info' },
     awaiting_user: { label: '填好 · 等你点发', cls: 'wait' },
     running:       { label: '专用 Chrome 填表中…', cls: 'accent' },
@@ -147,7 +150,7 @@
           <span class="pill ${pf.cover_h ? 'good' : ''}">横/16:9 封面 ${pf.cover_h ? '✓' : '–'}</span>
           ${ep.publishJson?.copy_txt_path ? '<span class="pill good">文案.txt ✓</span>' : ''}
           ${(ep.videoPath || ep.publishJson?.folder) ? '<button class="btn s" id="pkOpenFolderBtn" title="在访达中打开 final/上传 文件夹，方便手动拖拽上传">📂 打开上传文件夹</button>' : ''}
-          ${!(ep.archived || ep.publishJson?.archived) ? '<button class="btn s" id="pkArchiveBtn" title="已发完或不再推进，从发布队列移入复盘">✓ 已发完 · 移入复盘</button>' : ''}
+          ${!(ep.archived || ep.publishJson?.archived) ? '<button class="btn s" id="pkArchiveBtn" title="已发完或不再推进，从发布队列移入复盘">归档到复盘</button>' : ''}
           ${showArchivedPub ? '<button class="btn ghost s" id="togArchivedPack">隐藏已归档</button>' : ''}
         </div>
         ${ep.videoPath && (ep.videoPath.includes('/') || ep.videoPath.startsWith('~')) ? `
@@ -570,7 +573,7 @@
           <button class="btn s" id="cfCheckLoggedBtn" title="只勾选当前已登录的平台">只选已登录</button>
           <button class="btn" id="cfLocalizeBtn">${PS.icon('spark', 'sm')}分平台适配文案（中→英）</button>
           <button class="btn primary" id="fillAll">${PS.icon('chrome', 'sm')}分批填表已勾选平台</button>
-          ${!(ep.archived || ep.publishJson?.archived) ? '<button class="btn good" id="cfArchiveBtn" title="本条视频已发完，移出发布待办并进入复盘">✓ 已发完 · 移入复盘</button>' : '<button class="btn ghost s" id="togArchivedCf">隐藏已归档</button>'}
+          ${!(ep.archived || ep.publishJson?.archived) ? '<button class="btn good" id="cfArchiveBtn" title="归档本期，保留已核实作品和未发布状态">归档到复盘</button>' : '<button class="btn ghost s" id="togArchivedCf">隐藏已归档</button>'}
         </div>
       </div>
 
@@ -578,7 +581,7 @@
         ${active.map(pid => {
           const p = PS.PLATFORMS[pid];
           const t = ep.tasks[pid] || { state: 'planned', detail: '等待开跑' };
-          const sm = STATE_META[t.state] || STATE_META.planned;
+          const sm = t.receiptStatus === 'verified' ? {label:'平台已核实',cls:'good'} : t.receiptStatus === 'confirmed' ? {label:'已发 · 待核验',cls:'wait'} : STATE_META[t.state] || STATE_META.planned;
           const platState = (PS.S.platforms || {})[pid] || {};
           const isLogged = platState.loggedIn !== false;
           const defaultChecked = isLogged && ['planned', 'failed'].includes(t.state);
@@ -589,14 +592,18 @@
             btn = `<button class="btn primary s" data-fill="${pid}">重试填表</button>`
               + (t.hasScreenshot ? `<button class="btn s" data-shot="${pid}">看现场截图</button>` : '');
           } else if (t.state === 'awaiting_user') {
-            btn = `<button class="btn good s" data-sync="${pid}">我已点发 → 自动取链</button>`
+            btn = `<button class="btn good s" data-sync="${pid}">我已发布 · 核对回执</button>`
               + `<button class="btn s" data-mark="${pid}">贴链确认</button>`
               + (t.hasScreenshot ? `<button class="btn s" data-shot="${pid}">看截图</button>` : '');
           } else if (t.state === 'scheduled') {
             btn = `<button class="btn s" data-sync="${pid}">核对定时并取链</button><button class="btn s" data-mark="${pid}">改状态</button>`;
           } else if (t.state === 'published') {
-            btn = `<a class="btn s" href="${PS.esc(t.url || '#')}" target="_blank" rel="noopener">打开作品 ↗</a>`
-              + (t.hasScreenshot ? `<button class="btn s" data-shot="${pid}">存档</button>` : `<button class="btn s" data-fill="${pid}">重填</button>`);
+            btn = (t.url && /^https?:\/\//i.test(t.url)
+              ? `<a class="btn s" href="${PS.esc(t.url)}" target="_blank" rel="noopener">打开作品 ↗</a>`
+              : '<a class="btn s" href="#wendy/receipts">查看回执</a>')
+              + (t.hasScreenshot ? `<button class="btn s" data-shot="${pid}">存档</button>` : '');
+          } else if (['uncertain','submitting'].includes(t.state)) {
+            btn='<a class="btn s" href="#wendy/receipts">先核实作品</a>';
           }
 
           const stMap = PS.S.settings.platformStrategy || {};
@@ -608,7 +615,7 @@
 
           return `<div class="pub-card ${t.state}">
             <div class="row">
-              <input type="checkbox" data-pick-plat="${pid}" ${defaultChecked ? 'checked' : ''} title="勾选加入批量填表队列" style="width:15px;height:15px;cursor:pointer;flex:none">
+              <input type="checkbox" data-pick-plat="${pid}" ${['published','uncertain','submitting','scheduled'].includes(t.state)?'disabled':''} ${defaultChecked ? 'checked' : ''} title="勾选加入批量填表队列" style="width:15px;height:15px;cursor:pointer;flex:none">
               ${PS.plogo(pid, 22)}<b>${p.name}</b>
               <span class="pill" style="font-size:10px;padding:1px 6px">${stratTag}</span>
               ${!isLogged ? '<span class="pill warn" style="font-size:10px;padding:1px 5px">未登录</span>' : ''}

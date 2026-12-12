@@ -20,7 +20,7 @@
 
   // ==================== 首页入口统一并入「中控」（#dashboard） ====================
   PS.pages.home = function () {
-    return PS.pages.dashboard();
+    return PS.pages.today();
   };
 
   function openQuickImportModal() {
@@ -70,6 +70,7 @@
   }
 
   // ==================== 上来就拍 · 一键全自动（Autopilot）弹窗 ====================
+  PS.openAutopilot = openAutopilotModal;
   function openAutopilotModal() {
     let pollTimer = null;
     PS.modal({
@@ -77,8 +78,8 @@
       wide: true,
       body: `<div class="stack" id="apHost">
         <div class="callout-warm" style="font-size:13px;line-height:1.6">
-          <b>不用写稿、不用管封面、不用想标题和 Hashtag。</b><br>
-          选一条刚拍好的原片，1 次点击后台自动跑完：<b>离线转写 → 删口误挑 Hook → -16 LUFS 渲染 → 用逐字稿出 6 动机备选标题 → 生成 3 比例封面 → 适配所有启用平台的中/英文案与标签</b>，最后直接落到打包页让你 10 秒核对点发。
+          <b>从已拍好的原片开始。</b><br>
+          选一条刚拍好的原片，1 次点击后台自动跑完：<b>离线转写 → 删口误挑 Hook → -16 LUFS 渲染 → 用逐字稿出 6 动机备选标题 → 生成 3 比例封面 → 适配所有启用平台的中/英文案与标签</b>，在打包页核对成片、标题与封面后，由你决定是否发布。
         </div>
         <div>
           <label class="sub" style="display:block;margin-bottom:4px">本机原片路径（.mp4 / .mov）</label>
@@ -92,7 +93,7 @@
           <input type="text" id="apTitleIn" placeholder="留空也可以，AI 会直接听你的口播起标题">
         </div>
         <div class="row" style="gap:16px;flex-wrap:wrap;font-size:13px">
-          <label class="row" style="gap:6px;cursor:pointer"><input type="checkbox" id="apSubs" checked style="accent-color:var(--accent)"> 烧录口播字幕</label>
+          <label class="row" style="gap:6px;cursor:pointer"><input type="checkbox" id="apSubs" ${PS.editPrefs?.burn_subs === false ? '' : 'checked'} style="accent-color:var(--accent)"> 烧录口播字幕</label>
           <label class="row" style="gap:6px;cursor:pointer"><input type="checkbox" id="apCovers" checked style="accent-color:var(--accent)"> 自动出 3 比例封面</label>
           <label class="row" style="gap:6px;cursor:pointer"><input type="checkbox" id="apLocalize" checked style="accent-color:var(--accent)"> 自动适配各平台中/英文案与标签</label>
         </div>
@@ -138,7 +139,7 @@
                   stop();
                   if (st.state === 'done') {
                     pillEl.className = 'pill good';
-                    pillEl.textContent = '✓ 全自动流水线已完成（成片 + 6 标题 + 3 封面 + 文案）';
+                    pillEl.textContent = '成片已校验 · '+(st.result?.titlesCount||0)+' 个备选标题 · '+(st.result?.hasCovers?'封面完成':'未生成封面')+' · '+(st.result?.localizedCount||0)+' 份平台文案';
                     if (st.result?.episodeId) PS.setActivePubEp(st.result.episodeId);
                     await PS.syncFromBackend();
                     goEl.hidden = false;

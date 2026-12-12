@@ -285,7 +285,7 @@ def test_v051_lifecycle_archive_and_auto_review(tmp_path: Path, monkeypatch) -> 
     boot = client.get("/api/bootstrap").json()
     ep99 = next(e for e in boot["publishEpisodes"] if e["id"] == pub_id)
     assert ep99["archived"] is True
-    assert ep99["tasks"]["douyin"]["state"] == "published"
+    assert ep99["tasks"]["douyin"]["state"] == "skipped"  # 归档不等于发布
 
 
 def test_v051_pipeline_recycle_bin_restore_and_purge_clean_slate(tmp_path: Path, monkeypatch) -> None:

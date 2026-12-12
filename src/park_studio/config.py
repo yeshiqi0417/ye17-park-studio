@@ -18,6 +18,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "editEngine": "auto",           # auto（中/重动效且 Editroom 在线时直连）| ffmpeg | editroom
     "editroomMcpUrl": "http://127.0.0.1:47920/mcp",
     "platformTransportMode": "cli_first",  # cli_first（官方 CLI 优先，未就绪自动回退 Chrome CDP）| cdp_only
+    "dailyCollection": True,
     "proactiveEnabled": True,       # Milestone 2 主动性引擎总开关
     "watchEnabled": True,           # 原片目录自动监听开关
     "watchDir": "~/Movies/ParkStudio/Inbox",

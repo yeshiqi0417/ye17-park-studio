@@ -239,7 +239,7 @@
     PS.api = async function (method, url, body) {
       const m = String(method || 'GET').toUpperCase();
       // 轮询日志/作业状态的小接口不弹出全局胶囊以免闪烁
-      const silentPoll = m === 'GET' && /\/api\/cut\/jobs\//.test(String(url || ''));
+      const silentPoll = m === 'GET' && (/\/api\/cut\/jobs\//.test(url) || url.startsWith('/api/today') || (url==='/api/bootstrap' && document.body.classList.contains('focused-studio')));
       const done = silentPoll
         ? () => {}
         : PS.busy.start(labelForApi(m, url), { delayMs: m === 'GET' ? 180 : 0 });

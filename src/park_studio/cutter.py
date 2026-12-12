@@ -16,22 +16,17 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
-import threading
-import time
-import uuid
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from . import ai, config, db, materials, projects, publisher, videocut
+from . import ai, config, materials, projects, publisher, videocut
 
-CN = timezone(timedelta(hours=8))
+
 EXTRA_BIN_DIRS = [str(Path.home() / "bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
 FONTS = ("PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "WenQuanYi Micro Hei")
 PUNCT_END = re.compile(r"([，。！？、；：,.!?;:…]+)$")
@@ -601,62 +596,6 @@ def land_into_publish_project(
     }
 
 
-class CutJobManager:
-    """线程安全的后台剪辑任务管理（供前端每秒轮询进度与实时日志）。"""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._jobs: dict[str, dict[str, Any]] = {}
-
-    def start(self, kind: str, title: str, fn: Callable[[Callable[[str], None]], dict[str, Any]]) -> dict[str, Any]:
-        jid = uuid.uuid4().hex[:10]
-        job = {
-            "id": jid,
-            "kind": kind,
-            "title": title,
-            "state": "running",
-            "logs": [f"[{datetime.now(CN).strftime('%H:%M:%S')}] 启动任务：{title}"],
-            "result": None,
-            "error": "",
-            "startedAt": time.time(),
-            "finishedAt": 0.0,
-        }
-        with self._lock:
-            self._jobs[jid] = job
-            if len(self._jobs) > 25:
-                oldest = sorted(self._jobs.keys(), key=lambda k: self._jobs[k]["startedAt"])[0]
-                self._jobs.pop(oldest, None)
-
-        def log_fn(msg: str) -> None:
-            line = f"[{datetime.now(CN).strftime('%H:%M:%S')}] {msg}"
-            with self._lock:
-                self._jobs[jid]["logs"].append(line)
-
-        def worker() -> None:
-            try:
-                res = fn(log_fn)
-                with self._lock:
-                    self._jobs[jid]["state"] = "done"
-                    self._jobs[jid]["result"] = res
-                    self._jobs[jid]["finishedAt"] = time.time()
-            except Exception as exc:
-                log_fn(f"失败：{exc}")
-                with self._lock:
-                    self._jobs[jid]["state"] = "failed"
-                    self._jobs[jid]["error"] = str(exc)
-                    self._jobs[jid]["finishedAt"] = time.time()
-
-        threading.Thread(target=worker, daemon=True).start()
-        return self.get(jid) or job
-
-    def get(self, jid: str) -> dict[str, Any] | None:
-        with self._lock:
-            j = self._jobs.get(jid)
-            if not j:
-                return None
-            return {**j, "logs": list(j["logs"])}
-
-
 def _fmt_srt_ts(sec: float) -> str:
     ms = max(0, int(round(sec * 1000)))
     h, rem = divmod(ms, 3600000)
@@ -717,6 +656,3 @@ def translate_srt(
         "backend": res["backend"],
         "model": res["model"],
     }
-
-
-JOBS = CutJobManager()

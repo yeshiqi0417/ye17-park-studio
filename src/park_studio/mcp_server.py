@@ -13,12 +13,15 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from . import __version__
 import httpx
 
 DEFAULT_API_BASE = os.environ.get("PARK_STUDIO_URL", "http://127.0.0.1:8792").rstrip("/")
 
 SERVER_INSTRUCTIONS = (
     "你是接入 Park Studio 的主动内容制片 Agent，负责驱动创作者的多平台内容流水线。"
+    "先用 studio_daily_brief 看真实进度。明确结果后，再比较已有工具、AI、本人时间和可以争取的外部资源；任何报价、试做和预计收益均需标出证据。"
+    "用 studio_plan_day 安排 120 分钟内的任务，studio_record_learning 记有依据的判断，studio_resource_option 记录可验收的候选方案。不自动外联或支出。"
     "必须严格遵守人机边界："
     "1) 严禁替用户挑题或代写初稿——核心选题与口播稿必须由用户亲手完成；"
     "2) 拿到用户拍好的原片后，调用 studio_ingest_video 完成转写、判断口播/非口播、A/B-roll 建议、生成帧对齐 editSpec、前 3 秒 Hook 建议和 6 个标题备选（此时绝不调用 Editroom）；"
@@ -82,7 +85,6 @@ TOOLS: list[dict[str, Any]] = [
                 "motion_level": {
                     "type": "string",
                     "enum": ["light", "medium", "heavy"],
-                    "default": "medium",
                     "description": "动效档位：light（轻）/ medium（中）/ heavy（重）",
                 },
                 "cover_input": {"type": "string", "description": "用户给的封面主视觉/大字一句话想法"},
@@ -100,7 +102,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "burn_subs": {"type": "boolean", "default": True},
+                "burn_subs": {"type": "boolean"},
                 "generate_covers": {"type": "boolean", "default": True},
                 "localize_copy": {"type": "boolean", "default": True},
                 "edit_engine": {"type": "string", "enum": ["auto", "ffmpeg", "editroom"], "description": "可选覆盖剪辑引擎"},
@@ -208,6 +210,23 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+TOOLS.extend([
+    {"name":"studio_daily_brief","description":"读取今日时间、待办、上周执行、发布凭证、实际收入、偏好、决策和可用资源。仅查询本机。",
+     "inputSchema":{"type":"object","properties":{}}},
+    {"name":"studio_plan_day","description":"按已确认的目标调整当天未开始的任务，保留完成与暂停记录。总预算 120 分钟。不替本人决定表达、付款或外联。",
+     "inputSchema":{"type":"object","required":["day","goal","reason","tasks"],"properties":{
+         "day":{"type":"string"},"goal":{"type":"string"},"reason":{"type":"string"},
+         "tasks":{"type":"array","items":{"type":"object","required":["title","minutes","detail","action"],"properties":{
+           "minutes":{"type":"integer","minimum":1,"maximum":120},"title":{"type":"string"},"detail":{"type":"string"},
+           "action":{"type":"string","enum":["#wendy","#wendy/resources","#wendy/receipts","#wendy/jobs","#wendy/style","#business","#cut/import","#pool","#pub-pack","#pub-confirm","#ops","#review","#dashboard","#write"]}}}}}}},
+    {"name":"studio_record_learning","description":"追加有证据的经营判断或下一步。原话只记录本人输入，不能把预算、联系计划当成已经执行。",
+     "inputSchema":{"type":"object","required":["kind","body"],"properties":{"body":{"type":"string"},"kind":{"type":"string","enum":["原话","反馈","结果","判断","下一步"]}}}},
+    {"name":"studio_resource_option","description":"登记达到具体结果所需的资源和验收条件，比较内部执行、自动化或外部人力。cost 为预计每月人民币，hours 为每月可节省的本人小时，0 表示待测。只记录，无外部动作。",
+     "inputSchema":{"type":"object","required":["provider","need","outcome","cost","hours"],"properties":{
+        "id":{"type":"integer"},"provider":{"type":"string"},"need":{"type":"string"},"outcome":{"type":"string"},
+        "cost":{"type":"number"},"hours":{"type":"number"},"stage":{"type":"string","enum":["候选","待寻找","试做","采用","搁置"]},"result":{"type":"string"}}}}
+])
+
 def _call_backend(method: str, path: str, body: dict[str, Any] | None = None, *, base_url: str = DEFAULT_API_BASE, timeout: float = 180.0) -> dict[str, Any]:
     url = f"{base_url}{path}"
     try:
@@ -231,6 +250,12 @@ def _call_backend(method: str, path: str, body: dict[str, Any] | None = None, *,
 
 def dispatch_tool(name: str, args: dict[str, Any] | None = None, *, base_url: str = DEFAULT_API_BASE) -> dict[str, Any]:
     a = args or {}
+    if name == "studio_daily_brief":
+        return _call_backend("GET","/api/today",base_url=base_url)
+    route={"studio_plan_day":"/api/today/plan","studio_record_learning":"/api/wendy/notes","studio_resource_option":"/api/wendy/resources"}.get(name)
+    if route:
+        result=_call_backend("POST",route,a,base_url=base_url)
+        return result if isinstance(result,dict) else {"items":result}
     if name == "studio_get_status":
         return _call_backend("GET", "/api/workflow/status", base_url=base_url, timeout=30.0)
     if name == "studio_list_workflows":
@@ -247,30 +272,30 @@ def dispatch_tool(name: str, args: dict[str, Any] | None = None, *, base_url: st
             "title": a.get("title", ""),
             "workflow": a.get("workflow", ""),
             "skip_transcribe": bool(a.get("skip_transcribe", False)),
-        }, base_url=base_url, timeout=300.0)
+        }, base_url=base_url, timeout=3600.0)
     if name == "studio_apply_decisions":
         return _call_backend("POST", "/api/workflow/decide", {
             "title": a.get("title", ""),
             "title_index": a.get("title_index"),
             "hook_approved": a.get("hook_approved", ""),
-            "motion_level": a.get("motion_level", "medium"),
+            "motion_level": a.get("motion_level", ""),
             "cover_input": a.get("cover_input", ""),
             "edit_engine": a.get("edit_engine", ""),
         }, base_url=base_url, timeout=30.0)
     if name == "studio_produce_package":
         return _call_backend("POST", "/api/workflow/produce", {
-            "burn_subs": bool(a.get("burn_subs", True)),
+            "burn_subs": a.get("burn_subs"),
             "generate_covers": bool(a.get("generate_covers", True)),
             "localize_copy": bool(a.get("localize_copy", True)),
             "edit_engine": a.get("edit_engine", ""),
             "output_video_path": a.get("output_video_path", ""),
-        }, base_url=base_url, timeout=180.0)
+        }, base_url=base_url, timeout=3600.0)
     if name == "studio_sync_editroom_export":
         return _call_backend("POST", "/api/workflow/sync-editroom-export", {
             "output_path": a.get("output_path", ""),
             "generate_covers": bool(a.get("generate_covers", True)),
             "localize_copy": bool(a.get("localize_copy", True)),
-        }, base_url=base_url, timeout=180.0)
+        }, base_url=base_url, timeout=3600.0)
     if name == "studio_prepare_publish":
         return _call_backend("POST", "/api/workflow/prepare-publish", {
             "platforms": a.get("platforms"),
@@ -293,10 +318,12 @@ def dispatch_tool(name: str, args: dict[str, Any] | None = None, *, base_url: st
         }, base_url=base_url, timeout=30.0)
     if name == "studio_collect_metrics":
         f_res = _call_backend("POST", "/api/collect/followers", {}, base_url=base_url, timeout=180.0)
-        m_res = _call_backend("POST", "/api/collect/metrics", {}, base_url=base_url, timeout=240.0)
+        m_res = _call_backend("POST", "/api/collect/metrics", {}, base_url=base_url, timeout=1200.0)
         st = _call_backend("GET", "/api/workflow/status", base_url=base_url, timeout=30.0)
         return {
-            "ok": True,
+            "ok": bool(m_res.get("ok") and f_res.get("ok", True)),
+            "partial": bool(m_res.get("partial") or f_res.get("errors")),
+            "errors": (m_res.get("errors") or []) + (f_res.get("errors") or []),
             "followersCollected": f_res.get("collected", 0),
             "worksCollected": m_res.get("collected", 0),
             "status": st,
@@ -340,7 +367,7 @@ def handle_jsonrpc(msg: dict[str, Any], *, base_url: str = DEFAULT_API_BASE) -> 
             result = {
                 "protocolVersion": client_proto,
                 "capabilities": {"tools": {}, "resources": {}},
-                "serverInfo": {"name": "park-studio", "version": "0.6.0"},
+                "serverInfo": {"name": "park-studio", "version": __version__},
                 "instructions": SERVER_INSTRUCTIONS,
             }
         elif method == "ping":

@@ -71,7 +71,7 @@
         <div class="acts">
           <button class="btn" id="btnOnboardingTop">${PS.icon('spark', 'sm')}选平台引导</button>
           <a class="btn" href="#position">${PS.icon('star', 'sm')}我的定位</a>
-          <a class="btn" href="#releases">${PS.icon('spark', 'sm')}上新 · v0.5.0</a>
+          <a class="btn" href="#releases">${PS.icon('spark', 'sm')}上新 · v0.7.0</a>
           <a class="btn" href="https://github.com/zinan92/park-studio/issues" target="_blank" rel="noopener">GitHub Issues ↗</a>
         </div>
       </div>
@@ -847,28 +847,28 @@
       <div class="ph">
         <div>
           <h1>咨询客户 CRM</h1>
-          <p>记录从内容流量转化的 1v1 咨询与合作线索（SQLite 本地持久化，零虚构示例客户）。</p>
+          <p>管理线索、阶段和报价。实际到款请在「经营」中单独登记。</p>
         </div>
         <div class="acts">
-          <button class="btn primary" id="addClientBtn">${PS.icon('plus', 'sm')}新增客户</button>
+          <a class="btn" href="#business">经营与实收</a><button class="btn primary" id="addClientBtn">${PS.icon('plus', 'sm')}新增客户</button>
         </div>
       </div>
 
       ${!list.length ? PS.previewCard({
         badge: '空状态 · 零虚构客户数据',
         title: '还没有录入咨询客户',
-        desc: '点击右上角「新增客户」开始追踪你的咨询线索、来源作品、阶段与成交金额。所有记录仅保存在本机 ~/.park-studio/studio.db。',
+        desc: '点击右上角「新增客户」开始追踪你的咨询线索、来源作品、阶段与报价。所有记录仅保存在本机 ~/.park-studio/studio.db。',
         img: '',
         primaryBtn: `<button class="btn primary s" id="addClientBtn2">${PS.icon('plus', 'sm')}录入第一位客户</button>`,
       }) : `
         <div class="kpi-row" style="grid-template-columns:repeat(3,minmax(0,1fr))">
           <div class="kpi-card"><div class="kpi-lab">客户总数</div><div class="kpi-val">${list.length}</div></div>
           <div class="kpi-card"><div class="kpi-lab">已成交</div><div class="kpi-val" style="color:var(--good)">${list.filter(c => c.stage === '已成交').length}</div></div>
-          <div class="kpi-card"><div class="kpi-lab">累计成交金额</div><div class="kpi-val" style="color:var(--accent)">¥${PS.fmt(totalAmt)}</div></div>
+          <div class="kpi-card"><div class="kpi-lab">已成交客户报价</div><div class="kpi-val" style="color:var(--accent)">¥${PS.fmt(totalAmt)}</div></div>
         </div>
         <section class="card pad-0">
           <div class="tbl-wrap"><table class="tbl">
-            <thead><tr><th>客户</th><th>领域</th><th>来源</th><th>阶段</th><th class="n">金额</th><th>下一步</th><th>备注</th><th class="n">操作</th></tr></thead>
+            <thead><tr><th>客户</th><th>领域</th><th>来源</th><th>阶段</th><th class="n">报价</th><th>下一步</th><th>备注</th><th class="n">操作</th></tr></thead>
             <tbody>${list.map(c => `<tr>
               <td><b>${PS.esc(c.name)}</b></td>
               <td class="sub">${PS.esc(c.niche || '–')}</td>
@@ -898,7 +898,7 @@
           </div>
           <div class="sys-2col">
             <div><label class="sub">来源渠道 / 作品</label><input type="text" id="clSrc" placeholder="如 抖音 / YouTube / X"></div>
-            <div><label class="sub">预估或成交金额（元）</label><input type="number" id="clAmt" value="0" min="0"></div>
+            <div><label class="sub">预估报价（元）</label><input type="number" id="clAmt" value="0" min="0"></div>
           </div>
           <div><label class="sub">下一步动作</label><input type="text" id="clNext" placeholder="如 预约本周五沟通"></div>
           <div><label class="sub">备注</label><textarea id="clNote" rows="2" placeholder="需求痛点与背景…"></textarea></div>
@@ -1389,7 +1389,7 @@
       if (opsFilter === 'high_intent') return l.intent === 'high_intent' && l.status !== 'ignored';
       if (opsFilter === 'question') return l.intent === 'question' && l.status !== 'ignored';
       if (opsFilter === 'pending') return l.status === 'pending';
-      if (opsFilter === 'done') return l.status === 'replied' || l.status === 'converted';
+      if (opsFilter === 'done') return l.status === 'replied' || l.repliedAt || !!l.repliedText;
       return true;
     });
     const pendingInView = filteredLeads.filter(l => !l.repliedText && l.status === 'pending');
@@ -1441,29 +1441,29 @@
           <div class="sub" style="font-size:11.5px;margin-top:4px">${f.worksCount || 0} 条作品 · ${f.totalViews ? 'CLI+CDP 实测' : '打开专用 Chrome 采流可补全播放与留存'}</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-lab">L2 意向层 · 高意向潜客</div>
+          <div class="kpi-lab">L2 · 意向评论（含求资料）</div>
           <div class="kpi-val" style="color:var(--hot)">${f.highIntent || 0}</div>
           <div class="sub" style="font-size:11.5px;margin-top:4px">
             已扫 ${f.scannedComments || 0} 评 · 占评 ${f.intentSharePct || 0}%${f.intentPer1kViews != null ? ` · 千播 ${f.intentPer1kViews} 人` : ''}
           </div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-lab">L3 承接层 · 合规回评率</div>
+          <div class="kpi-lab">L3 · 意向评论回复率</div>
           <div class="kpi-val" style="color:var(--accent)">${f.replyRatePct || 0}%</div>
-          <div class="sub" style="font-size:11.5px;margin-top:4px">已回 ${f.highIntentReplied || 0} / ${f.highIntent || 0} · 待承接 ${f.highIntentPending || 0} 位</div>
+          <div class="sub" style="font-size:11.5px;margin-top:4px">已回 ${f.highIntentReplied || 0} / ${f.highIntent || 0} · 待核对 ${f.highIntentPending || 0} 条</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-lab">L4 转化层 · 客户与成交</div>
-          <div class="kpi-val" style="color:var(--good)">${f.totalClients || 0} 线索 · ${f.wonClients || 0} 成交</div>
-          <div class="sub" style="font-size:11.5px;margin-top:4px">评论直转 ${f.convertedFromComments || 0} 人 · 累计成交 ¥${PS.fmt(f.wonAmount || 0)}</div>
+          <div class="kpi-lab">L4 · 客户与实收</div>
+          <div class="kpi-val" style="color:var(--good)">${f.totalClients || 0} 线索 · ${f.wonClients || 0} 付费</div>
+          <div class="sub" style="font-size:11.5px;margin-top:4px">评论入库 ${f.convertedFromComments || 0} 人 · <a href="#business">实收 ¥${((f.receivedCents || 0) / 100).toLocaleString("zh-CN", {maximumFractionDigits:2})}</a></div>
         </div>
       </section>
 
       <section class="card stack">
         <div class="card-h">
           <div>
-            <h3>单条作品转化效率榜（Keep vs. Revisit）</h3>
-            <span class="sub">按高意向潜客与转化效率排序，而非播放量 —— 帮你留下“少播高转”的好钩子，复盘“高播低转”的作品</span>
+            <h3>单条作品反馈</h3>
+            <span class="sub">实收优先，其次看入库线索和意向评论。求资料、询价和付款分开看。</span>
           </div>
           <span class="sub" style="font-size:12px">${ov.lastSyncAt ? `上次扫评 ${PS.fmtRelTime(ov.lastSyncAt)}` : '尚未扫描评论'}</span>
         </div>
@@ -1581,6 +1581,7 @@
                   ${intentBadge(l)}
                   <span class="sub" style="font-size:11.5px">《${PS.esc((l.workTitle || '').slice(0, 22))}》${l.diggCount ? ` · ${l.diggCount}赞` : ''}</span>
                   <span class="grow"></span>
+                  ${l.clientId ? `<a href="#business/${Number(l.clientId)}" class="btn s">客户记录</a>` : `<button type="button" class="btn s" data-client-lead="${idx}">记为线索</button>`}
                   ${l.repliedText ? '<span class="pill good" style="font-size:11px">✓ 已回复</span>' : (l.status === 'pending' ? `<button class="btn ghost s" data-ignore-lead="${idx}" style="height:24px;padding:0 8px;font-size:11.5px;opacity:.7">忽略</button>` : statusBadge(l))}
                 </div>
                 <div style="font-size:14px;line-height:1.55;color:var(--ink)">${PS.esc(l.text)}</div>
@@ -1616,13 +1617,13 @@
       <section class="card stack">
         <div class="card-h">
           <div>
-            <h3>回复话术复盘（保留高转化 · 淘汰低效话术）</h3>
+            <h3>回复话术与线索入库</h3>
             <span class="sub">统计每套合规回复模板的发送量与转入客户池比例</span>
           </div>
         </div>
         ${!tplStats.length ? `<div class="sub">发送过合规回复并开始跟进线索后，这里会自动沉淀每套话术的转化对比。</div>` : `
           <div class="tbl-wrap"><table class="tbl">
-            <thead><tr><th>话术模板</th><th class="n">已发回复</th><th class="n">转入客户</th><th class="n">线索转化率</th><th>建议动作</th></tr></thead>
+            <thead><tr><th>话术模板</th><th class="n">已发回复</th><th class="n">转入客户</th><th class="n">线索入库率</th><th>建议动作</th></tr></thead>
             <tbody>
               ${tplStats.map(t => `<tr>
                 <td><b>${PS.esc(t.label)}</b></td>
@@ -1847,6 +1848,22 @@
           };
         },
       });
+    });
+
+    main.querySelectorAll('[data-client-lead]').forEach(b => b.onclick = async () => {
+      const lead = filteredLeads[+b.dataset.clientLead];
+      b.disabled = true;
+      try {
+        const res = await PS.api('POST', '/api/ops/comments/to-client', {
+          workId:lead.workId, commentId:lead.commentId, nextStep:'核实需求，确认是否需要跟进',
+        });
+        if (res.overview) PS.S.opsOverview = res.overview;
+        PS.toast('已记录线索及来源作品', 'good');
+        location.hash = '#business/' + res.client.id;
+      } catch (err) {
+        b.disabled = false;
+        PS.toast(err.message || '未能保存线索', 'warn');
+      }
     });
 
     main.querySelectorAll('[data-ignore-lead]').forEach(b => b.onclick = async () => {

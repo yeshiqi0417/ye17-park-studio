@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from statistics import median
 from typing import Any
 
-from . import cdp, config, db, platform_cli, platforms
+from . import cdp, config, db, platform_cli, platforms, receipts
 
 CN = timezone(timedelta(hours=8))
 
@@ -328,7 +328,7 @@ async def _collect_bilibili(client: cdp.CDPClient) -> list[dict[str, Any]]:
             arc = a.get("Archive") or {}
             st = a.get("stat") or {}
             bvid = str(arc.get("bvid") or "").strip()
-            if not bvid:
+            if not bvid or arc.get("state") not in (0,"0",None):
                 continue
             ts = int(arc.get("ptime") or arc.get("ctime") or 0)
             items.append({
@@ -370,7 +370,13 @@ async def _collect_channels(client: cdp.CDPClient) -> list[dict[str, Any]]:
             })()""",
         )
         if not isinstance(data, dict) or data.get("errCode") != 0:
-            return
+            # A session can redirect after the application shell has loaded.
+            for _ in range(6):
+                location=await client.evaluate(sid,"location.pathname")
+                if 'login' in str(location).lower():
+                    raise PermissionError("视频号助手登录已过期，请在系统页重新扫码")
+                await asyncio.sleep(0.6)
+            raise RuntimeError("视频号助手未返回作品列表，请检查登录状态")
         for x in (data.get("data") or {}).get("list") or []:
             oid = str(x.get("objectId") or "").strip()
             if not oid:
@@ -395,7 +401,7 @@ async def _collect_channels(client: cdp.CDPClient) -> list[dict[str, Any]]:
                 "raw": {"description": desc_obj.get("description") or ""},
             })
 
-    await client.with_tab("https://channels.weixin.qq.com/platform", fn, wait_s=0.0)
+    await client.with_tab("https://channels.weixin.qq.com/platform/post/list", fn, wait_s=0.0)
     return items
 
 
@@ -619,7 +625,6 @@ async def _collect_global_dom_generic(
               return out;
             }})()""",
         )
-        today_s = datetime.now(CN).strftime("%Y-%m-%d")
         for idx, r in enumerate(rows or []):
             href = str(r.get("href") or "")
             txt = str(r.get("text") or "").strip()
@@ -634,7 +639,7 @@ async def _collect_global_dom_generic(
                 "work_id": wid,
                 "title": _clean_title(txt),
                 "url": href,
-                "published_at": today_s,
+                "published_at": "",
                 "published_ts": 0,
                 "duration_sec": 0,
                 "views": _parse_count(m_views.group(1)) if m_views else 0,
@@ -791,125 +796,104 @@ async def collect_all_works(
         for r in conn.execute("SELECT platform, state, disabled FROM platform_status").fetchall()
     }
     disabled = {pid for pid, info in ps_rows.items() if info["disabled"]}
-    enabled_all = [p for p in (target_platforms or list(platforms.PLAT_ORDER)) if p in platforms.PLATFORM_SPECS and p not in disabled]
-
+    requested = platforms.PLAT_ORDER if target_platforms is None else target_platforms
+    targets = [p for p in dict.fromkeys(requested) if p in platforms.PLATFORM_SPECS and p not in disabled]
     per_plat: dict[str, dict[str, Any]] = {}
     errors: list[dict[str, str]] = []
-    total_saved = 0
-    now_str = datetime.now(CN).strftime("%Y-%m-%d %H:%M:%S")
+    saved: set[tuple[str, str]] = set()
 
-    # 先把不支持作品采集的已启用平台显式标记为 unsupported，避免界面显示误导性的 0 条
-    for pid in enabled_all:
-        if pid not in COLLECTORS:
-            pname = platforms.PLATFORM_SPECS[pid]["name"]
-            note = platforms.PLATFORM_CAPABILITIES.get(pid, {}).get("note") or "暂不支持作品明细自动采集"
-            db.record_sync_state(conn, pid, "works", "unsupported", count=0, error_msg=note, at_str=now_str)
-            per_plat[pid] = {"ok": False, "status": "unsupported", "count": 0, "error": note}
+    def persist(pid: str, rows: list[dict[str, Any]]) -> int:
+        valid = []
+        for w in rows:
+            wid = str(w.get('work_id') or '').strip()
+            if not wid or wid in ('None','0','null') or (not w.get('url') and wid == str(w.get('title') or '')[:32]):
+                continue
+            raw = str(w.get('published_at') or '')
+            ts = int(w.get('published_ts') or (int(raw) if raw.isdigit() else 0))
+            if ts > 10**12:
+                ts //= 1000
+            valid.append({**w, 'platform':pid, 'work_id':wid, 'published_ts':ts,
+                          'published_at': _ts_to_day(ts) if ts else raw[:10]})
+        with conn:
+            upsert_works(conn, valid)
+        saved.update((pid, w['work_id']) for w in valid)
+        return len(valid)
 
-    wanted = [p for p in enabled_all if p in COLLECTORS]
-    cdp_wanted: list[str] = []
-
-    # 1. 有官方 CLI 且已授权的平台优先走官方 CLI 采集作品列表；
-    #    若官方 CLI 返回的字段不含播放量/留存（如抖音开放平台 video list），在保留历史播放与留存的同时：
-    #    - 若专用 Chrome 已在线，则自动叠加 CDP 补全播放量与 2s/5s 深度留存（hybrid_cli_cdp）；
-    #    - 若 Chrome 未运行，也不强制拉起 Chrome，直接保留 CLI 互动同步成果。
-    cli_enriched_pids: set[str] = set()
-    for pid in wanted:
-        tr = platform_cli.resolve_transport(pid, cfg, capability="works")
-        if tr["transport"] == "official_cli":
-            ad = platform_cli.get_adapter(pid)
-            cli_rows = ad.collect_works(count=30) if ad else None
-            if cli_rows:
-                norm_rows = []
-                for item in cli_rows:
-                    raw_pub = item.get("published_at") or ""
-                    pub_ts = int(item.get("published_ts") or (int(raw_pub) if str(raw_pub).isdigit() else 0))
-                    pub_day = _ts_to_day(pub_ts) if pub_ts else str(raw_pub)[:10]
-                    norm_rows.append({**item, "platform": pid, "published_at": pub_day, "published_ts": pub_ts})
-                n = upsert_works(conn, norm_rows)
-                total_saved += n
-                tot_v = sum(int(r.get("views") or 0) for r in norm_rows)
-                if n > 0:
-                    pname = platforms.PLATFORM_SPECS[pid]["name"]
-                    db.record_sync_state(conn, pid, "works", "ok", count=n, error_msg="", at_str=now_str)
-                    per_plat[pid] = {
-                        "ok": True,
-                        "status": "ok",
-                        "transport": "official_cli",
-                        "count": n,
-                        "views": tot_v,
-                        "updatedAt": now_str,
-                        "note": "" if tot_v > 0 else "官方 CLI 已同步基础作品与赞/评/藏/转；专用 Chrome 在线时自动补全播放与 2s/5s 留存",
-                    }
-                    db.log_event(
-                        conn, "采流量", pname, "官方 CLI 采集作品",
-                        f"实测 {n} 条作品 · 累计 {tot_v:,} 播放" if tot_v > 0 else f"实测 {n} 条作品互动（保留历史播放与留存）",
-                    )
-                    # 若官方接口未返回播放量且专用 Chrome 当前已在线，追加走 CDP 补齐播放与深度留存
-                    if tot_v == 0:
-                        try:
-                            if cdp.chrome_status(cfg).get("online"):
-                                cli_enriched_pids.add(pid)
-                                cdp_wanted.append(pid)
-                        except Exception:
-                            pass
-                    continue
-        cdp_wanted.append(pid)
-
-    # 2. 其余平台（或需要 CDP 补全播放/留存的平台）走专用 Chrome CDP
-    if cdp_wanted:
-        st = cdp.chrome_status(cfg)
-        if not st["online"]:
-            st = cdp.ensure_chrome(cfg, foreground=False)
+    async def browser_rows(pid: str, *, allow_launch: bool) -> list[dict[str, Any]]:
+        st = await asyncio.to_thread(cdp.chrome_status, cfg)
+        if not st.get("online"):
+            if not allow_launch:
+                raise RuntimeError("专用 Chrome 离线，播放和留存尚未更新")
+            st = await asyncio.to_thread(cdp.ensure_chrome, cfg, foreground=False)
+        if not st.get("ws_url"):
+            raise RuntimeError("专用 Chrome 连接未就绪")
         async with cdp.CDPClient(st["ws_url"], cmd_timeout=18.0) as client:
-            for pid in cdp_wanted:
-                pname = platforms.PLATFORM_SPECS[pid]["name"]
-                is_hybrid = pid in cli_enriched_pids
+            return await COLLECTORS[pid](client)
+
+    for pid in targets:
+        pname = platforms.PLATFORM_SPECS[pid]["name"]
+        reason, tr, status, n, views = "", "cdp", "ok", 0, None
+        if pid not in COLLECTORS:
+            status = "unsupported"
+            reason = platforms.PLATFORM_CAPABILITIES.get(pid, {}).get("note") or "暂不支持作品明细自动采集"
+        else:
+            # 独立处理每个平台。官方 CLI 读不到时才走浏览器，浏览器握手失败也记回执。
+            cli_problem = ""
+            try:
+                transport = await asyncio.to_thread(platform_cli.resolve_transport, pid, cfg, capability="works")
+                if transport["transport"] == "official_cli":
+                    ad = platform_cli.get_adapter(pid)
+                    rows = (await asyncio.to_thread(ad.collect_works, count=30) if ad else []) or []
+                    n = persist(pid, rows)
+                    if n:
+                        tr = "official_cli"
+                        views = sum(int(w.get('views') or 0) for w in rows) or None
+            except Exception as exc:
+                cli_problem = f"CLI {str(exc)[:80]} · "
+            if views is None:
+                # 抖音开放接口可能只返回互动；采到部分数据不刷新完整成功时间。
+                partial = n > 0
                 try:
-                    rows = await COLLECTORS[pid](client)
-                    n = upsert_works(conn, rows)
-                    if not is_hybrid:
-                        total_saved += n
-                    tot_v = sum(int(r.get("views") or 0) for r in rows)
-                    if n > 0:
-                        tr_label = "hybrid_cli_cdp" if is_hybrid else "cdp"
-                        db.record_sync_state(conn, pid, "works", "ok", count=max(n, int(per_plat.get(pid, {}).get("count") or 0)), error_msg="", at_str=now_str)
-                        per_plat[pid] = {"ok": True, "status": "ok", "transport": tr_label, "count": max(n, int(per_plat.get(pid, {}).get("count") or 0)), "views": tot_v, "updatedAt": now_str}
-                        db.log_event(conn, "采流量", pname, "CLI+CDP 融合补全" if is_hybrid else "采集作品流量", f"实测 {n} 条作品 · 累计 {tot_v:,} 播放")
-                    elif not is_hybrid:
-                        pstate = (ps_rows.get(pid) or {}).get("state", "warn")
-                        if pstate != "ok":
-                            reason = f"{pname} 尚未登录或登录态过期，请先去「系统」点登录"
-                            db.record_sync_state(conn, pid, "works", "not_logged_in", count=0, error_msg=reason, at_str=now_str)
-                            per_plat[pid] = {"ok": False, "status": "not_logged_in", "transport": "cdp", "count": 0, "error": reason}
-                            errors.append({"platform": pid, "name": pname, "kind": "works", "status": "not_logged_in", "error": reason})
-                            db.log_event(conn, "采流量", pname, "采集作品流量", "未登录（跳过）")
-                        else:
-                            reason = f"{pname} 已登录但本次未解析到作品（可能暂无作品或页面结构已改版）"
-                            db.record_sync_state(conn, pid, "works", "error", count=0, error_msg=reason, at_str=now_str)
-                            per_plat[pid] = {"ok": False, "status": "error", "transport": "cdp", "count": 0, "error": reason}
-                            errors.append({"platform": pid, "name": pname, "kind": "works", "status": "error", "error": reason})
-                            db.log_event(conn, "采流量", pname, "采集作品流量", "未解析到作品（可能改版）")
+                    rows = await asyncio.wait_for(browser_rows(pid, allow_launch=not partial), timeout=90)
+                    count = persist(pid, rows or [])
+                    if count:
+                        n = max(n, count)
+                        tr = "hybrid_cli_cdp" if partial else "cdp"
+                        views = sum(int(w.get('views') or 0) for w in rows)
+                        if pid=="xhs" and all((w.get("raw") or {}).get("source")=="xhs_profile" for w in rows):
+                            status,reason,views="partial","主页仅返回笔记和点赞，未返回播放量",None
+                    elif partial:
+                        status, reason = "partial", "仅更新互动，专用 Chrome 未读取到播放与留存"
+                    elif ps_rows.get(pid, {}).get('state') != 'ok':
+                        status, reason = "not_logged_in", cli_problem + f"{pname} 需重新检查登录状态"
+                    else:
+                        status, reason = "empty", cli_problem + f"{pname} 未解析到作品，可能暂无作品或页面有变化"
                 except Exception as exc:
-                    if is_hybrid:
-                        # 融合补全失败不影响已成功的 CLI 基础同步
-                        db.log_event(conn, "采流量", pname, "CDP 深度补全跳过", str(exc)[:60])
-                        continue
-                    err_txt = f"{pname} 采集异常：{str(exc)[:140]}"
-                    db.record_sync_state(conn, pid, "works", "error", count=0, error_msg=err_txt, at_str=now_str)
-                    per_plat[pid] = {"ok": False, "status": "error", "transport": "cdp", "count": 0, "error": err_txt}
-                    errors.append({"platform": pid, "name": pname, "kind": "works", "status": "error", "error": err_txt})
-                    db.log_event(conn, "采流量", pname, "采集作品流量", f"采集异常：{str(exc)[:50]}")
+                    status = "partial" if partial else ("not_logged_in" if isinstance(exc, PermissionError) else "error")
+                    cause = str(exc)[:140] or type(exc).__name__
+                    reason = ("仅更新作品互动，" if partial else cli_problem) + cause
+        attempted = datetime.now(CN).strftime("%Y-%m-%d %H:%M:%S")
+        db.record_sync_state(conn,pid,"works",status,count=n,error_msg=reason,at_str=attempted)
+        per_plat[pid] = dict(ok=status=="ok", status=status, transport=tr, count=n, views=views,
+                            updatedAt=attempted, error=reason, note=reason)
+        if reason and status != "unsupported":
+            errors.append(dict(platform=pid,name=pname,kind="works",status=status,error=reason))
+        db.log_event(conn,"采流量",pname,"采集作品流量",reason[:75] or f"实测 {n} 条作品 · 累计 {views:,} 播放")
 
-    conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES ('last_metrics_at', ?)", (now_str,))
-    conn.commit()
-
+    ok_rows = [row for row in per_plat.values() if row['ok']]
+    if ok_rows:
+        conn.execute("INSERT OR REPLACE INTO kv(k,v) VALUES ('last_metrics_at',?)", (ok_rows[-1]['updatedAt'],))
+        conn.commit()
+    latest = conn.execute("SELECT v FROM kv WHERE k='last_metrics_at'").fetchone()
+    result = receipts.reconcile(conn)
     return {
-        "ok": True,
-        "collected": total_saved,
+        "ok": bool(ok_rows) and not errors,
+        "partial": bool(saved) and bool(errors),
+        "collected": len(saved),
         "platforms": per_plat,
         "errors": errors,
-        "last_metrics_at": now_str,
+        "matched": result["matched"],
+        "last_metrics_at": latest["v"] if latest else "",
         "syncState": db.get_sync_state_map(conn),
         "platformStatus": platforms.get_platform_status_map(conn),
         "analytics": build_analytics(conn),
@@ -1004,7 +988,7 @@ def _group_episodes(works: list[dict[str, Any]], overrides: dict[str, str] | Non
                     "published_ts": int(w.get("published_ts") or 0),
                     "duration_sec": int(w.get("duration_sec") or 0),
                     "platforms": {w["platform"]: w},
-                    "manual": True,
+                    "manual": not ov.startswith("verified:"),
                 }
                 manual_groups[ov] = g
                 groups.append(g)
@@ -1122,7 +1106,11 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
         d["raw"] = _safe_raw(d.pop("raw_json", None))
         works.append(d)
     overrides = _load_episode_overrides(conn)
-    episodes = _group_episodes(works, overrides=overrides)
+    evidence_groups = {}
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='publish_receipts'").fetchone():
+        for ep,pid,wid in conn.execute("SELECT episode_id,platform,work_id FROM publish_receipts WHERE status='verified'"):
+            evidence_groups[f"{pid}:{wid}"]=f"verified:{ep}"
+    episodes = _group_episodes(works, overrides={**evidence_groups, **overrides})
 
     # 1. 抖音作品分析（含 2秒跳出/留存、5秒完播、全片完播、均看时长、封面点击率、单条涨粉、主页访问）
     dy_works = [w for w in works if w["platform"] == "douyin"]

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DIST="$ROOT/dist"
+DIST="${PARK_STUDIO_DIST:-$ROOT/dist}"
 APP="$DIST/Park Studio.app"
 DMG="$DIST/Park-Studio.dmg"
 
@@ -64,9 +64,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key>
   <string>com.parkstudio.desktop</string>
   <key>CFBundleVersion</key>
-  <string>0.5.0</string>
+  <string>0.7.0</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.5.0</string>
+  <string>0.7.0</string>
   <key>CFBundleExecutable</key>
   <string>ParkStudio</string>
   <key>CFBundleIconFile</key>

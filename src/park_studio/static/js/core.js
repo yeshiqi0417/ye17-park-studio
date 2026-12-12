@@ -138,6 +138,13 @@
     const count = s?.count ?? 0;
     const everConn = PS.platEverConnected(pid);
     if (status === 'unsupported') return { status, label: '仅辅助发布', cls: '', detail: err || '该平台暂不支持此项自动采数', lastTry, lastOk, count, everConn };
+    if (status === 'partial') return { status, label: '仅更新互动', cls: 'wait', detail: err || '播放与留存仍是上次数据', lastTry, lastOk, count, everConn: true };
+    if (status === 'empty') return { status, label: '未读取到作品', cls: 'wait', detail: err || '本次未取到作品，保留历史数据', lastTry, lastOk, count, everConn };
+    if (status === 'ok' && kind === 'works' && lastOk) {
+      const stamp = lastOk.replace(' ', 'T');
+      const when = Date.parse(/(Z|[+-]\d\d:\d\d)$/.test(stamp) ? stamp : stamp + '+08:00');
+      if (Date.now() - when >= 86400000) return { status: 'stale', label: '超过 24 小时未更新', cls: 'wait', detail: '上次成功采集 ' + lastOk, lastTry, lastOk, count, everConn: true };
+    }
     if (status === 'ok') return { status, label: lastOk ? `已更新 · ${PS.fmtRelTime(lastOk)}` : '已同步', cls: 'good', detail: '', lastTry, lastOk, count, everConn: true };
     if (!everConn && (status === 'not_logged_in' || status === 'error' || status === 'never')) {
       return { status: 'unconnected', label: '未接入', cls: '', detail: '暂未接入该账号，需要时去系统页登录即可', lastTry, lastOk, count, everConn: false };
@@ -508,10 +515,15 @@
     chromeMounted = true;
     document.getElementById('app').innerHTML = `
       <div class="app">
+        <nav class="daily-nav">
+          <a class="daily-logo" href="#today"><img width="26" height="26" src="/img/park-avatar.webp" alt="">Park Studio</a>
+          <div><a href="#today">今天</a><a href="#wendy">Wendy</a><a href="#business">经营</a><a href="#dashboard">工作台 ↗</a></div>
+          <button id="dailyTheme" title="切换深浅色" aria-label="切换深浅色">◐</button>
+        </nav>
         <header class="top-dock" id="chromeTop">
           <div class="top-dock-row">
             <div class="top-left">
-              <a class="lg-brand lg-island" href="#dashboard" title="Park Studio · Open-Source Creator OS">
+              <a class="lg-brand lg-island" href="#today" title="Park Studio · Open-Source Creator OS">
                 <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
                   <rect x="2" y="2" width="28" height="28" rx="8" fill="var(--cta-bg)"/>
                   <rect x="8.5" y="8.5" width="6" height="6" rx="1.8" fill="var(--cta-ink)"/>
@@ -566,6 +578,7 @@
         location.hash = w.def;
       };
     });
+    document.getElementById('dailyTheme').onclick=()=>PS.toggleTheme();
     document.getElementById('cmdkBtn').onclick = () => PS.cmdk();
     document.getElementById('soundQuickBtn').onclick = () => PS.fx?.toggle();
     PS.fx?.syncToggleBtn();
@@ -581,6 +594,7 @@
       const activeN = PS.activePlats().length;
       host.insertAdjacentHTML('beforeend', `<div class="lg-menu" role="menu">
         <div class="rp-lbl">系统与创作者中枢</div>
+        <a href="#today">今日执行</a><a href="#wendy">Wendy</a><a href="#business">经营与归因</a>
         <a href="#settings">${PS.icon('sliders', 'sm')}系统与体检 <span class="sub" style="margin-left:auto;font-size:11px">${onlineN}/${activeN}</span></a>
         <a href="#position">${PS.icon('star', 'sm')}我的定位</a>
         <a href="#clients">${PS.icon('users', 'sm')}咨询客户 ${(PS.S.clients || []).length ? `<span class="sub" style="margin-left:auto;font-size:11px">${PS.S.clients.length}</span>` : ''}</a>
@@ -687,6 +701,9 @@
   let mainObs = null;
   PS.shell = function (active, crumbs, inner, widthMode = '') {
     ensureChrome();
+    const mode = ['today','wendy','business'].includes(active);
+    document.body.classList.toggle('focused-studio', mode);
+    document.querySelectorAll('.daily-nav a').forEach(a=>a.classList.toggle('current',a.hash==='#'+active));
     PS.localizeDom?.(document.getElementById('chromeTop'));
     const ws = wsOf(active);
     PS._lastWs = ws;
@@ -719,8 +736,9 @@
 
   PS.pages = {};
   PS.route = function () {
-    const raw = (location.hash || '#dashboard').replace(/^#/, '');
+    const raw = (location.hash || '#today').replace(/^#/, '');
     const [head, sub, arg] = raw.split('/');
+    clearInterval(PS.dayTimer);
     const fn = PS.pages[head] || PS.pages.dashboard;
     fn(sub, arg);
     window.scrollTo(0, 0);
@@ -1201,6 +1219,7 @@
         if (ev.toast) PS.toast(`🤖 ${ev.toast}`, 'good');
         const activeEl = document.activeElement;
         const isTyping = activeEl && ['INPUT', 'TEXTAREA'].includes(activeEl.tagName);
+        if (['#today','#wendy','#business'].includes(location.hash.split('/')[0])) return;
         if (ev.autoFocus && ev.route && !isTyping && location.hash !== ev.route) {
           location.hash = ev.route;
         } else if (!isTyping) {
@@ -1216,11 +1235,17 @@
 
   PS.boot = async function () {
     window.addEventListener('hashchange', PS.route);
-    if (!location.hash || location.hash === '#home') location.hash = '#dashboard';
-    await PS.syncFromBackend();
-    PS.route();
+    if (!location.hash || location.hash === '#home') history.replaceState(null,'','#today');
+    if (['#today','#wendy'].includes(location.hash)) {
+      PS.route();
+      PS.initialSync=PS.syncFromBackend();
+      await PS.initialSync;
+    } else {
+      await PS.syncFromBackend();
+      PS.route();
+    }
     PS.connectLiveEvents();
-    if (PS.S.needsOnboarding) {
+    if (PS.S.needsOnboarding && !['#today','#wendy','#business'].includes(location.hash)) {
       setTimeout(() => PS.openOnboarding(), 180);
     }
   };

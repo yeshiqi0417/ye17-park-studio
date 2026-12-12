@@ -10,10 +10,11 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from . import business, jobs, preferences, receipts, today
 from . import ai, benchmarks, cdp, config, covers, cutter, daemon, dailies, db, deps, editroom, events, materials, metrics, mcp_server, operations, platform_cli, platforms, proactive, projects, publisher, studiopos, vault, workflow
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -44,6 +45,7 @@ class LifecycleArchiveReq(BaseModel):
 
 
 class CutUpdate(BaseModel):
+    aspect: str | None = None
     title: str | None = None
     density: str | None = None
     burn_subs: bool | None = None
@@ -283,7 +285,7 @@ class PickTitleReq(BaseModel):
 class AutopilotVideoReq(BaseModel):
     video_path: str
     title: str = ""
-    burn_subs: bool = True
+    burn_subs: bool | None = None
     generate_covers: bool = True
     localize_copy: bool = True
 
@@ -320,13 +322,13 @@ class WorkflowDecideReq(BaseModel):
     title: str = ""
     title_index: int | None = None
     hook_approved: str = ""
-    motion_level: str = "medium"
+    motion_level: str = ""
     cover_input: str = ""
     edit_engine: str = ""
 
 
 class WorkflowProduceReq(BaseModel):
-    burn_subs: bool = True
+    burn_subs: bool | None = None
     generate_covers: bool = True
     localize_copy: bool = True
     edit_engine: str = ""
@@ -426,20 +428,30 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
 
     conn = db.connect(db_file)
     db.init_db(conn)
+    business.ensure_schema(conn)
+    receipts.ensure_schema(conn)
+    preferences.ensure_schema(conn)
+    queue = jobs.Queue(db_file)
     run_bg = (db_file is None and os.environ.get("PARK_STUDIO_PROACTIVE", "1") != "0") if start_proactive is None else bool(start_proactive)
     watcher = proactive.ProactiveWatcher(conn) if run_bg else None
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
+        queue.recover()
         if watcher is not None:
             watcher.start()
+            daily.start()
         try:
             yield
         finally:
             if watcher is not None:
+                daily.stop()
                 watcher.stop()
 
     app = FastAPI(title="Park Studio", version=__version__, lifespan=_lifespan)
+
+    business.register(app,conn)
+    daily = today.register(app,conn,queue)
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
@@ -577,7 +589,7 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
     def _build_lifecycle(cfg: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         """把每条内容（Item / Product）串成统一的工厂流水线（写稿 → 待开拍 → 剪辑 → 打包 → 发布 → 已发进复盘）。
 
-        已归档或已在 platform_works 采到真实发布记录的旧期次自动标记为 review/archived，不干扰进行中待办。
+        归档、创作者确认、平台核实分别展示。仅发布回执可以证明发布；相似标题不影响待办。
         """
         ps = platforms.get_platform_status_map(conn)
         active_plats = [p for p in platforms.PLAT_ORDER if not ps.get(p, {}).get("disabled")]
@@ -585,22 +597,10 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
         seen_titles: set[str] = set()
 
         def _norm(s: str) -> str:
-            return "".join(ch for ch in (s or "").lower() if ch.isalnum())[:24]
+            return " ".join(s.casefold().split())
 
-        # 真实已发作品标题索引（用于自动识别已经发出去、该归入复盘的期次）
-        work_norms = {
-            _norm(r["title"])
-            for r in conn.execute("SELECT title FROM platform_works WHERE views > 0 OR likes > 0").fetchall()
-            if _norm(r["title"])
-        }
-
-        def _already_live(title_s: str) -> bool:
-            nt = _norm(title_s)
-            if not nt or len(nt) < 6:
-                return False
-            return any(nt in wn or wn in nt for wn in work_norms if len(wn) >= 6)
-
-        # 1. 发布期次（最接近卖出的内容排最前；已归档或已实测发布的直接归为 review，不干扰待办）
+        # 同名只用于减少本机相邻工位的重复展示，不能把另一篇相似标题的作品认作已发。
+        attached_outputs: set[str] = set()
         for ep in publisher.list_episodes(conn)[:12]:
             t = str(ep.get("title") or ep.get("nick") or "").strip()
             if not t:
@@ -613,18 +613,37 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
             has_localized = bool((pj.get("platforms") or {}))
             has_titles = bool(pj.get("title_candidates") or pj.get("picked_title_idx") is not None)
             tasks = ep.get("tasks") or {}
-            pub_done = sum(1 for p in active_plats if (tasks.get(p) or {}).get("state") == "published")
-            pub_wait = sum(1 for p in active_plats if (tasks.get(p) or {}).get("state") == "awaiting_user")
+            pub_done = sum(x.get("receiptStatus") in ("confirmed", "verified") for x in tasks.values())
+            pub_verified = sum(x.get("receiptStatus") == "verified" for x in tasks.values())
+            pub_wait = sum((tasks.get(p) or {}).get("state") == "awaiting_user" for p in active_plats)
+            unresolved = sum((tasks.get(p) or {}).get("state") in ("failed", "submitting", "uncertain", "scheduled")
+                             for p in active_plats)
             pkg_ready = has_cover and (has_localized or has_titles)
-            live_matched = _already_live(t)
-
-            if is_archived or (pub_done > 0 and pub_wait == 0) or live_matched:
-                cur_stage = "review"
-                cur_label = "已发 · 进复盘" if (live_matched or pub_done > 0) else "已归档"
-                next_label, next_hash = "去复盘 ›", "#review"
-                next_action = "该视频已发布完成，可到复盘页查看 1/3/7 天同龄数据与完播曲线。"
-            else:
+            stage = pj.get("productionState")
+            if not is_archived:
                 seen_titles.add(_norm(t))
+            if ep.get("videoPath"):
+                attached_outputs.add(ep["videoPath"])
+
+            if is_archived or (pub_done and not pub_wait and not unresolved):
+                cur_stage = "review"
+                if pub_done:
+                    cur_label = "平台已核实" if pub_done == pub_verified else "已记录发布 · 待核实"
+                    next_action = f"已记录 {pub_done} 个平台，已匹配 {pub_verified} 份平台作品回执。"
+                else:
+                    cur_label = "已归档"
+                    next_action = "本期只做了归档，尚无发布回执。"
+                next_label, next_hash = "去复盘 ›", "#review"
+            elif stage in ("editing", "packaging", "failed"):
+                cur_stage = "cut" if stage == "editing" else "package"
+                cur_label = {"editing":"待完成剪辑", "packaging":"正在打包", "failed":"制作失败"}[stage]
+                next_label, next_hash = ("去剪辑 ›", "#cut") if stage == "editing" else ("检查打包 ›", "#pub-pack")
+                next_action = pj.get("productionError") or "请等待成片和发布包校验通过。"
+            elif unresolved:
+                cur_stage, cur_label = "publish", f"待核对 · {unresolved} 家"
+                next_label, next_hash = "检查平台 ›", "#pub-confirm"
+                next_action = "请核对失败、定时或提交未决的平台，已确认发布的平台不会重复分发。"
+            else:
                 if pub_wait > 0 or (has_video and pkg_ready):
                     cur_stage = "publish"
                     cur_label = f"待点发 · {pub_wait} 家" if pub_wait else "待一键填表发布"
@@ -644,31 +663,33 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
                 "episodeId": ep["id"],
                 "episode": ep["episode"],
                 "title": t,
-                "archived": bool(is_archived or live_matched),
+                "archived": is_archived,
                 "stages": {
                     "topic": True,
                     "script": True,
-                    "shoot": has_video or is_archived or live_matched,
-                    "cut": has_video or is_archived or live_matched,
-                    "package": pkg_ready or is_archived or live_matched,
-                    "publish": pub_done > 0 or is_archived or live_matched,
-                    "review": pub_done > 0 or is_archived or live_matched,
+                    "shoot": has_video or pub_done > 0,
+                    "cut": has_video or pub_done > 0,
+                    "package": (pkg_ready and stage not in ("editing", "packaging", "failed")) or pub_done > 0,
+                    "publish": pub_done > 0,
+                    "review": pub_verified > 0,
                 },
                 "currentStage": cur_stage,
                 "currentLabel": cur_label,
                 "nextAction": next_action,
                 "nextLabel": next_label,
                 "nextHash": next_hash,
-                "meta": f"EP{ep['episode']} · {pub_done}/{len(active_plats)} 已发",
+                "meta": f"EP{ep['episode']} · {pub_done} 已记录 · {pub_verified} 已核实",
             })
 
         # 2. 剪辑/待开拍工程（明确区分「稿已定·待开拍」与「剪辑中」，避免没拍就假装在剪辑）
         for r in conn.execute("SELECT * FROM cut_projects ORDER BY updated_at DESC LIMIT 3").fetchall():
             t = str(r["title"] or "").strip()
-            if not t or _norm(t) in seen_titles or _already_live(t):
+            if not t or _norm(t) in seen_titles:
+                continue
+            meta = _load_cut_meta(r["id"])
+            if meta.get("outputPath") in attached_outputs:
                 continue
             seen_titles.add(_norm(t))
-            meta = _load_cut_meta(r["id"])
             has_src = bool(str(r["source_file"] or "").strip())
             has_out = bool(meta.get("outputPath"))
             if has_out:
@@ -699,7 +720,7 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
         # 3. 选题与写稿（跳过已归入复盘的旧题）
         for r in conn.execute("SELECT * FROM topics WHERE trash=0 ORDER BY updated_at DESC LIMIT 12").fetchall():
             t = str(r["title"] or "").strip()
-            if not t or _norm(t) in seen_titles or _already_live(t):
+            if not t or _norm(t) in seen_titles:
                 continue
             seen_titles.add(_norm(t))
             has_body = len(str(r["body"] or "").strip()) >= 80
@@ -787,7 +808,7 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
             pj["archived_at"] = ts
             pj["archived_action"] = req.action
             conn.execute("UPDATE publish_episodes SET publish_json=?, updated_at=? WHERE id=?", (json.dumps(pj, ensure_ascii=False), ts, req.id))
-            new_state = "published" if req.action == "done" else "skipped"
+            new_state = "skipped"  # Archive never certifies a publication.
             conn.execute(
                 "UPDATE publish_tasks SET state=?, updated_at=? WHERE episode_id=? AND state IN ('awaiting_user', 'planned')",
                 (new_state, ts, req.id),
@@ -938,8 +959,10 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
 
     @app.post("/api/workflow/decide")
     def api_workflow_decide(req: WorkflowDecideReq) -> dict[str, Any]:
+        if req.motion_level and req.motion_level not in preferences.OPTIONS["motion_level"]:
+            raise HTTPException(400, "无效的动效档位")
         try:
-            return workflow.apply_decisions(
+            result = workflow.apply_decisions(
                 conn,
                 title=req.title,
                 title_index=req.title_index,
@@ -951,6 +974,10 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+
+        if req.motion_level:
+            preferences.observe(conn,result.get("item",{}).get("videoPath"),{"motion_level":req.motion_level})
+        return result
 
     @app.post("/api/workflow/produce")
     def api_workflow_produce(req: WorkflowProduceReq | None = None) -> dict[str, Any]:
@@ -986,6 +1013,8 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
         item = workflow.load_active_item(conn)
         if not item or not item.get("episodeId"):
             raise HTTPException(400, "当前没有已打包的在制内容，请先调用 /api/workflow/produce")
+        if item.get("step") not in ("approve_publish","published","review"):
+            raise HTTPException(409, "制作未完成，不能进入发布")
         ep_id = int(item["episodeId"])
         cfg = config.load_config()
         ps = platforms.get_platform_status_map(conn)
@@ -1355,7 +1384,7 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
         def run_install(log_fn) -> dict[str, Any]:
             return deps.install_deps(targets, log=log_fn)
 
-        job = cutter.JOBS.start("install_deps", "一键安装本地依赖", run_install)
+        job = queue.start("install_deps", "一键安装本地依赖", run_install, request=req)
         return {"ok": True, "job": job}
 
     @app.get("/api/media/stream")
@@ -1715,6 +1744,10 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
         row = conn.execute("SELECT * FROM cut_projects WHERE id=?", (cut_id,)).fetchone()
         if not row:
             raise HTTPException(404, "剪辑工程不存在")
+        if req.aspect is not None and req.aspect not in preferences.OPTIONS["aspect"]:
+            raise HTTPException(400, "无效的画面比例")
+        if req.pause_s is not None and not 0 <= req.pause_s <= 5:
+            raise HTTPException(400, "停顿需在 0 到 5 秒之间")
         ts = db.now_iso()
         title = req.title if req.title is not None else row["title"]
         density = req.density if req.density is not None else row["density"]
@@ -1747,6 +1780,9 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
         )
         conn.commit()
         meta_patch: dict[str, Any] = {}
+        if req.aspect is not None:
+            meta_patch["aspect"]=req.aspect
+        preferences.observe(conn,row["source_file"],{"aspect":req.aspect,"pause_s":req.pause_s,"burn_subs":req.burn_subs})
         if req.drop_idx is not None:
             meta_patch["dropIdx"] = req.drop_idx
         if req.pause_s is not None:
@@ -1795,6 +1831,9 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
         }
         lines_json = "[]" if (src_changed and not srt_str) else row["lines_json"]
         if src_changed:
+            pref=preferences.effective(conn)
+            meta_patch.update(pauseS=pref.get("pause_s",0.8),aspect=pref.get("aspect","keep"))
+            conn.execute("UPDATE cut_projects SET burn_subs=? WHERE id=?",(int(pref.get('burn_subs',True)),cut_id))
             meta_patch["dropIdx"] = []
             meta_patch["outputPath"] = ""
             meta_patch["publishFolder"] = ""
@@ -1871,7 +1910,7 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
             log_fn(f"分析完成：共 {len(plan_data['lines'])} 句，自动标出 {len(plan_data['drop'])} 处重来/语气词可剪")
             return {"linesCount": len(plan_data["lines"]), "dropCount": len(plan_data["drop"]), "engine": tr.get("engine")}
 
-        job = cutter.JOBS.start("transcribe", f"本地转写 {vp.name}", run_job)
+        job = queue.start("transcribe", f"本地转写 {vp.name}", run_job, cut_id=cut_id, source=row["source_file"], request=req)
         return {"ok": True, "job": job}
 
     @app.post("/api/cut/{cut_id}/ai-plan")
@@ -1915,7 +1954,7 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
             log_fn(f"规划完成 ✓ 挑出 {len(res['hooks'])} 句原话 Hook + {len(res['shots'])} 个动效镜头（{res['backend']}/{res['model']}）")
             return res
 
-        job = cutter.JOBS.start("ai_plan", f"独立剪辑 Agent 排镜头表", run_job)
+        job = queue.start("ai_plan", f"独立剪辑 Agent 排镜头表", run_job, cut_id=cut_id, source=row["source_file"])
         return {"ok": True, "job": job}
 
     @app.post("/api/cut/{cut_id}/proofread")
@@ -1949,7 +1988,7 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
             log_fn(f"字幕校对完成 ✓ 共修正 {res['fixedCount']} 处同音错字/专有名词（{res['backend']}/{res['model']}）")
             return {"fixedCount": res["fixedCount"], "backend": res["backend"], "model": res["model"]}
 
-        job = cutter.JOBS.start("proofread", "AI 字幕错别字校对", run_job)
+        job = queue.start("proofread", "AI 字幕错别字校对", run_job, cut_id=cut_id, source=row["source_file"])
         return {"ok": True, "job": job}
 
     @app.post("/api/cut/{cut_id}/render")
@@ -1965,38 +2004,56 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
         cfg = config.load_config()
         drop = req.drop_idx if (req and req.drop_idx is not None) else (meta.get("dropIdx") or [])
         hooks = req.hook_idx if (req and req.hook_idx is not None) else json.loads(row["hook_idx_json"] or "[]")
-        pause_s = float(req.pause_s if (req and req.pause_s is not None) else (meta.get("pauseS") or 0.8))
+        from . import production
+        pause_s = float(req.pause_s if (req and req.pause_s is not None) else meta.get("pauseS", 0.8))
         burn_subs = bool(req.burn_subs if (req and req.burn_subs is not None) else row["burn_subs"])
-        aspect = (req.aspect if req and req.aspect else None) or meta.get("aspect") or "keep"
+        explicit = req.model_dump(exclude_unset=True) if req else {}
+        aspect = explicit.get("aspect") or meta.get("aspect") or "keep"
+        if aspect == "16:9":
+            aspect = "16x9"
 
         if mode == "rough":
             plan_data = _load_cut_plan(cut_id)
             if not plan_data or not plan_data.get("sentences"):
                 raise HTTPException(400, "尚未完成本机语音转写（请先点「1. 本地转写与口误分析」）")
+            active = workflow.load_active_item(conn) or {}
+            linked = active.get("cutId") == cut_id and active.get("videoPath") == str(vp)
+            active_id = active.get("episodeId") if linked else None
 
             def run_rough(log_fn) -> dict[str, Any]:
-                ep_dir = config.projects_dir() / f"EP{row['episode']}"
-                ep_dir.mkdir(parents=True, exist_ok=True)
-                tmp_out = ep_dir / "rendered.mp4"
-                r_res = cutter.render_rough_cut(vp, plan_data, tmp_out, drop=drop, hooks=hooks, pause_s=pause_s, burn_subs=burn_subs, aspect=aspect, log=log_fn)
-                tr_txt = "\n".join(str(x.get("text") or "") for x in (plan_data.get("lines") or []) if x.get("i") not in set(drop))
                 c2 = db.connect(db_file)
                 try:
-                    landed = cutter.land_into_publish_project(c2, title=row["title"], rendered_mp4=tmp_out, transcript_text=tr_txt, cfg=cfg, log=log_fn)
-                    c2.execute("UPDATE cut_projects SET status='done', updated_at=? WHERE id=?", (db.now_iso(), cut_id))
+                    landed = production.render(
+                        c2, source=vp, plan=plan_data, title=row["title"], drop=drop, hooks=hooks,
+                        pause_s=pause_s, burn_subs=burn_subs, aspect=aspect, cfg=cfg, episode_id=active_id,
+                        package_next=bool(active_id), log=log_fn,
+                    )
+                    cur = c2.execute(
+                        "UPDATE cut_projects SET status='done', hook_idx_json=?, burn_subs=?, updated_at=? "
+                        "WHERE id=? AND source_file=?",
+                        (json.dumps(hooks), int(burn_subs), db.now_iso(), cut_id, row["source_file"]),
+                    )
                     c2.commit()
+                    if not cur.rowcount:
+                        raise ValueError("渲染期间已切换原片。成片已保留，未覆盖新工程。")
                     _save_cut_meta(c2, cut_id, {
                         "outputPath": landed["videoPath"],
                         "publishFolder": landed["folder"],
-                        "dropIdx": drop,
-                        "pauseS": pause_s,
+                        "dropIdx": drop, "pauseS": pause_s, "aspect": aspect,
                     })
-                    db.log_event(c2, f"EP{row['episode']}", "一键粗剪", "渲染成片并落盘", f"{r_res['durationText']} · {r_res['sizeMb']}MB")
+                    if active_id:
+                        latest = workflow.load_active_item(c2) or {}
+                        if latest.get("episodeId") == active_id:
+                            latest.update({"outputPath": landed["videoPath"], "hookApproved": "",
+                                           "step": "decide" if latest.get("step") == "decide" else "produce"})
+                            workflow.save_active_item(c2, latest)
+                    db.log_event(c2, f"EP{landed['publishEpisode']['episode']}", "一键粗剪", "渲染成片并落盘",
+                                 f"{landed['durationText']} · {landed['sizeMb']}MB")
+                    return landed
                 finally:
                     c2.close()
-                return {**r_res, **landed}
 
-            job = cutter.JOBS.start("render_rough", f"一键粗剪渲染 · {row['title'][:20]}", run_rough)
+            job = queue.start("render_rough", f"一键粗剪渲染 · {row['title'][:20]}", run_rough, cut_id=cut_id, source=row["source_file"], request=req)
             return {"ok": True, "job": job}
 
         # 高级动效模式：导出 worktable.json 到标准工程目录，若已授权则真执行剪辑 Agent 产出 MP4 + 自动落盘
@@ -2018,6 +2075,9 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
             if allow_exec:
                 log_fn(f"已获得本地执行授权，正在拉起剪辑 Agent（{cut_backend}）在工程目录中真正执行剪辑与动效渲染…")
                 target_mp4 = upload_dir / "视频（全平台）.mp4"
+                before = target_mp4.stat().st_mtime_ns if target_mp4.exists() else None
+                if target_mp4.exists() and target_mp4.samefile(vp):
+                    raise ValueError("动效输出会覆盖原片，请更换工程目录。")
                 prompt = (
                     f"你是全能视频剪辑与动效 Agent。请直接在当前工作目录（{ep_dir}）中完成这期视频的实际剪辑与渲染：\n"
                     f"1. 原片路径：{vp}\n"
@@ -2030,7 +2090,9 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
                 )
                 res = ai.run_agent_execute(prompt, cwd=ep_dir, cfg=cfg, timeout=360)
                 log_fn(f"剪辑 Agent 执行完毕（{res['backend']}/{res['model']}），正在扫描 final/上传/ 成片…")
-                mp4s = sorted(upload_dir.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
+                if not target_mp4.is_file() or target_mp4.stat().st_mtime_ns == before:
+                    raise ValueError("剪辑 Agent 没有产出新视频，旧文件不会作为成片。")
+                production.check_output(target_mp4, vp)
                 out_payload: dict[str, Any] = {
                     "worktablePath": str(analysis_wt),
                     "agentReply": res["text"],
@@ -2039,20 +2101,18 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
                     "executed": True,
                     "folder": str(ep_dir),
                 }
-                if mp4s:
-                    c2 = db.connect(db_file)
-                    try:
-                        imp = publisher.import_from_project_dir(c2, str(ep_dir), cfg=cfg)
-                        c2.execute("UPDATE cut_projects SET status='done', updated_at=? WHERE id=?", (db.now_iso(), cut_id))
-                        c2.commit()
-                        _save_cut_meta(c2, cut_id, {"outputPath": str(mp4s[0]), "publishFolder": str(ep_dir)})
-                        out_payload["videoPath"] = str(mp4s[0])
-                        out_payload["publishEpisode"] = imp["episode"]
-                        log_fn(f"✓ 检测到新渲染成片：{mp4s[0].name}，已自动导入发布工作台！")
-                    finally:
-                        c2.close()
-                else:
-                    log_fn("提示：Agent 已完成回复，但未在 final/上传/ 检测到新 .mp4（可在下方查看执行回执或改用一键粗剪）。")
+                c2 = db.connect(db_file)
+                try:
+                    ep = publisher.import_from_project_dir(c2, str(ep_dir), cfg=cfg)["episode"]
+                    saved = publisher.pack_episode(c2, ep["id"], video_path=str(target_mp4))
+                    c2.execute("UPDATE cut_projects SET status='done', updated_at=? WHERE id=?", (db.now_iso(), cut_id))
+                    c2.commit()
+                    _save_cut_meta(c2, cut_id, {"outputPath": str(target_mp4), "publishFolder": str(ep_dir)})
+                    out_payload["videoPath"] = str(target_mp4)
+                    out_payload["publishEpisode"] = saved["episode"]
+                    log_fn(f"已验证并导入成片：{target_mp4.name}")
+                finally:
+                    c2.close()
                 return out_payload
 
             log_fn(f"未开启本地执行授权，正在以只读规划模式调用剪辑 Agent（{cut_backend}）…")
@@ -2064,12 +2124,12 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
             log_fn(f"剪辑规划完成（{res['backend']}/{res['model']}）。如需让 Agent 直接动手剪出成片，请在「系统 → 独立剪辑 Agent」开启本地执行授权。")
             return {"worktablePath": wt_path, "agentReply": res["text"], "backend": res["backend"], "model": res["model"], "executed": False}
 
-        job = cutter.JOBS.start("render_motion", f"高级动效 Agent · {row['title'][:20]}", run_motion_agent)
+        job = queue.start("render_motion", f"高级动效 Agent · {row['title'][:20]}", run_motion_agent, cut_id=cut_id, source=row["source_file"], request=req)
         return {"ok": True, "job": job}
 
     @app.get("/api/cut/jobs/{job_id}")
     def api_cut_job(job_id: str) -> dict[str, Any]:
-        job = cutter.JOBS.get(job_id)
+        job = queue.get(job_id)
         if not job:
             raise HTTPException(404, "找不到该剪辑任务")
         return job
@@ -2457,6 +2517,7 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
 
     @app.delete("/api/clients/{client_id}")
     def delete_client(client_id: int) -> dict[str, Any]:
+        business.require_deletable(conn,client_id)
         cur = conn.execute("DELETE FROM clients WHERE id=?", (client_id,))
         conn.commit()
         if cur.rowcount == 0:
@@ -2789,79 +2850,60 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
         cfg = config.load_config()
         ep_title = (req.title or "").strip() or vp.stem
 
+        from . import production
+        pref = preferences.effective(conn)
+        burn = req.burn_subs if req.burn_subs is not None else pref.get("burn_subs", True)
+
         def run_autopilot(log_fn) -> dict[str, Any]:
-            log_fn(f"1/5 本机离线转写原片并分析口误与停顿：{vp.name} …")
-            plan_data = cutter.transcribe_video(vp, cfg=cfg, log=log_fn)
-            lines = plan_data.get("lines") or []
+            log_fn(f"1/5 本机离线转写并分析口误：{vp.name}")
+            plan_data = production.plan_for(vp, cfg, log_fn)
             drop = list(plan_data.get("drop") or [])
-            kept = [ln for ln in lines if ln["i"] not in set(drop)] or lines
-            hooks: list[int] = []
+            hooks = []
             try:
-                log_fn("2/5 调用 AI 从口播原话中挑出最抓人的开头 Hook…")
-                planned = cutter.ai_plan_shots(plan_data, title=ep_title, density="低", cfg=cfg, positioning_text=_positioning_text())
+                log_fn("2/5 从原话中选择开场")
+                planned = cutter.ai_plan_shots(
+                    plan_data, title=ep_title, density=workflow.MOTION_TO_DENSITY.get(pref.get("motion_level"), "低"),
+                    cfg=cfg, positioning_text=_positioning_text(),
+                )
                 hooks = planned.get("hooks") or []
             except Exception as exc:
-                log_fn(f"AI 挑 Hook 跳过（{exc}），自动使用首句有效原话")
-            if not hooks and kept:
-                hooks = [int(kept[0]["i"])]
-
-            log_fn("3/5 正在渲染 -16 LUFS 响度统一 + 字幕成片并落盘到统一工程目录…")
-            tmp_out = config.projects_dir() / "autopilot_latest.mp4"
-            r_res = cutter.render_rough_cut(vp, plan_data, tmp_out, drop=drop, hooks=hooks, burn_subs=req.burn_subs, log=log_fn)
-            tr_txt = "\n".join(str(x.get("text") or "") for x in kept)
-
+                log_fn(f"AI 挑选开场失败（{exc}），保留原有开场。")
+            log_fn("3/5 渲染并校验成片")
             c2 = db.connect(db_file)
             try:
-                landed = cutter.land_into_publish_project(c2, title=ep_title, rendered_mp4=tmp_out, transcript_text=tr_txt, cfg=cfg, log=log_fn)
+                landed = production.render(
+                    c2, source=vp, plan=plan_data, title=ep_title, drop=drop, hooks=hooks,
+                    pause_s=float(pref.get("pause_s", 0.8)), burn_subs=burn,
+                    aspect=pref.get("aspect", "keep"), cfg=cfg, log=log_fn,
+                )
                 ep = landed["publishEpisode"]
                 ep_id = ep["id"]
-
-                titles_res = None
-                try:
-                    log_fn("4/5 根据口播逐字稿生成 6 个不同动机的备选标题与封面大字…")
-                    titles_res = publisher.generate_title_candidates(c2, ep_id, transcript=tr_txt, cfg=cfg)
-                    if titles_res.get("candidates"):
-                        top0 = titles_res["candidates"][0]
-                        picked = publisher.pick_title_candidate(c2, ep_id, index=0, title=top0["title"], cover_text=top0["cover_text"])
-                        ep = picked["episode"]
-                        log_fn(f"已自动先套用第 1 个推荐标题（{top0['motive']}）：{top0['title']}")
-                except Exception as exc:
-                    log_fn(f"6 标题生成跳过（{exc}），可在打包页手动重试")
-
-                cov_res = None
-                if req.generate_covers:
+                pj = ep["publishJson"]
+                candidates = pj.get("title_candidates") or []
+                log_fn("4/5 生成标题供人挑选")
+                if not candidates:
                     try:
-                        log_fn("5/5 自动抽帧生成 3 比例封面（9:16 / 4:3 / 16:9）并适配多平台中英文案…")
-                        cov_head = (ep.get("publishJson") or {}).get("cover_headline") or ep["title"]
-                        cov_res = covers.generate_episode_covers(c2, ep_id, mode="local", headline=cov_head, cfg=cfg)
-                        ep = cov_res["episode"]
+                        titles = publisher.generate_title_candidates(c2, ep_id, transcript=pj.get("transcript", ""), cfg=cfg)
+                        candidates = titles.get("candidates") or []
                     except Exception as exc:
-                        log_fn(f"自动出封面跳过（{exc}）")
-
-                loc_res = None
-                if req.localize_copy:
-                    try:
-                        loc_res = publisher.localize_episode_copy(c2, ep_id, cfg=cfg)
-                        ep = loc_res["episode"]
-                        log_fn(f"✓ 已为 {loc_res['localized']} 个启用平台生成专属中/英文案与 Hashtags！")
-                    except Exception as exc:
-                        log_fn(f"多平台文案适配跳过（{exc}）")
-
-                db.log_event(c2, f"EP{ep['episode']}", "Autopilot", "原片一条龙全自动完成", f"{r_res['durationText']} · 6 标题 + 3 封面")
+                        log_fn(f"标题生成失败，保留原题，可在打包页重试：{exc}")
+                log_fn("5/5 制作并核对所需封面、文案")
+                cov, loc = production.package(
+                    c2, ep_id, headline=pj.get("cover_headline") or ep["title"],
+                    generate_covers=req.generate_covers, localize_copy=req.localize_copy, cfg=cfg,
+                )
+                ep = publisher.get_episode(c2, ep_id)
+                db.log_event(c2, f"EP{ep['episode']}", "Autopilot", "成片待确认",
+                             f"{landed['durationText']} · {len(candidates)} 个备选标题")
                 return {
-                    "ok": True,
-                    "episode": ep,
-                    "episodeId": ep_id,
-                    "videoPath": landed["videoPath"],
-                    "folder": landed["folder"],
-                    "titlesCount": len((titles_res or {}).get("candidates") or []),
-                    "hasCovers": bool(cov_res),
-                    "localizedCount": (loc_res or {}).get("localized", 0),
+                    "ok": True, "episode": ep, "episodeId": ep_id, "videoPath": landed["videoPath"],
+                    "folder": landed["folder"], "titlesCount": len(candidates), "hasCovers": bool(cov),
+                    "localizedCount": loc.get("localized", 0),
                 }
             finally:
                 c2.close()
 
-        job = cutter.JOBS.start("autopilot", f"一键全自动出片 · {ep_title[:20]}", run_autopilot)
+        job = queue.start("autopilot", f"一键全自动出片 · {ep_title[:20]}", run_autopilot, request=req)
         return {"ok": True, "job": job}
 
     @app.post("/api/publish/{episode_id}/generate-covers")
@@ -3044,4 +3086,13 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
     def index():
         return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-store"})
 
+    queue.handlers.update({
+        "transcribe":lambda cid,p:api_cut_transcribe(cid,CutTranscribeReq(**p)),
+        "ai_plan":lambda cid,p:api_cut_ai_plan(cid),
+        "proofread":lambda cid,p:api_cut_proofread(cid),
+        "render_rough":lambda cid,p:api_cut_render(cid,CutRenderReq(**p)),
+        "render_motion":lambda cid,p:api_cut_render(cid,CutRenderReq(**p)),
+        "autopilot":lambda cid,p:api_autopilot_from_video(AutopilotVideoReq(**p)),
+        "install_deps":lambda cid,p:api_deps_install(DepsInstallReq(**p))
+    })
     return app

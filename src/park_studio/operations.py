@@ -18,7 +18,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
-from . import config, db, platform_cli
+from . import business, config, db, platform_cli
 
 DOUYIN_CREATOR_COMMENT_URL = "https://creator.douyin.com/creator-micro/interactive/comment"
 
@@ -582,31 +582,35 @@ def convert_lead_to_client(
     next_step: str = "已引导私信，跟进需求与方案",
 ) -> dict[str, Any]:
     """一键将评论区高意向潜客转入咨询客户 CRM，并自动绑定来源作品与回复话术归因。"""
-    row = conn.execute(
-        "SELECT * FROM comment_leads WHERE platform='douyin' AND work_id=? AND comment_id=?",
-        (str(work_id), str(comment_id)),
-    ).fetchone()
-    if not row:
-        raise KeyError("未找到对应评论线索")
-    if row["client_id"]:
-        ex = conn.execute("SELECT * FROM clients WHERE id=?", (row["client_id"],)).fetchone()
-        if ex:
-            return {"ok": True, "alreadyExists": True, "client": dict(ex), "overview": build_ops_overview(conn)}
+    with conn:
+        row = conn.execute(
+            "SELECT * FROM comment_leads WHERE platform='douyin' AND work_id=? AND comment_id=?",
+            (str(work_id), str(comment_id)),
+        ).fetchone()
+        if not row:
+            raise KeyError("未找到对应评论线索")
+        if row["client_id"]:
+            ex = conn.execute("SELECT * FROM clients WHERE id=?", (row["client_id"],)).fetchone()
+            if ex:
+                return {"ok": True, "alreadyExists": True, "client": dict(ex), "overview": build_ops_overview(conn)}
 
-    now_iso = db.now_iso()
-    wtitle = str(row["work_title"] or work_id)[:24]
-    tpl_label = (REPLY_TEMPLATES.get(row["template_key"]) or {}).get("label") or row["template_key"] or "手动"
-    source = f"抖音评论 · {wtitle}"
-    note = f"意图：{row['intent_tag']}｜原评：{str(row['text'])[:80]}｜话术：{tpl_label}"
-    cur = conn.execute(
-        "INSERT INTO clients(name, niche, stage, amount, source, next_step, note, created_at) VALUES (?,?,?,?,?,?,?,?)",
-        (str(row["author_name"] or "抖音用户"), niche, "新线索", int(amount), source, next_step, note, now_iso),
-    )
-    cid = int(cur.lastrowid)
-    conn.execute(
-        "UPDATE comment_leads SET status='converted', client_id=?, updated_at=? WHERE platform='douyin' AND work_id=? AND comment_id=?",
-        (cid, now_iso, str(work_id), str(comment_id)),
-    )
+        now_iso = db.now_iso()
+        wtitle = str(row["work_title"] or work_id)[:24]
+        tpl_label = (REPLY_TEMPLATES.get(row["template_key"]) or {}).get("label") or row["template_key"] or "手动"
+        source = f"抖音评论 · {wtitle}"
+        note = f"意图：{row['intent_tag']}｜原评：{str(row['text'])[:80]}｜话术：{tpl_label}"
+        cur = conn.execute(
+            "INSERT INTO clients(name, niche, stage, amount, source, next_step, note, created_at) VALUES (?,?,?,?,?,?,?,?)",
+            (str(row["author_name"] or "抖音用户"), niche, "新线索", int(amount), source, next_step, note, now_iso),
+        )
+        cid = int(cur.lastrowid)
+        conn.execute(
+            "UPDATE comment_leads SET status='converted', client_id=?, updated_at=? WHERE platform='douyin' AND work_id=? AND comment_id=?",
+            (cid, now_iso, str(work_id), str(comment_id)),
+        )
+        conn.execute("""
+            INSERT INTO client_origin(client_id,platform,work_id,title,comment_id,updated_at)
+            VALUES (?,'douyin',?,?,?,?)""", (cid, str(work_id), row['work_title'] or str(work_id), str(comment_id), now_iso))
     db.log_event(conn, "运营", "抖音", "评论线索入库客户", f"{row['author_name']} ← {wtitle}")
     conn.commit()
     client_obj = {
@@ -669,7 +673,8 @@ def build_ops_overview(conn: sqlite3.Connection, cfg: dict[str, Any] | None = No
                  intent_score DESC, digg_count DESC, comment_ts DESC"""
         ).fetchall()
     ]
-    clients_rows = [dict(r) for r in conn.execute("SELECT * FROM clients ORDER BY id DESC").fetchall()]
+    ledger = business.summary(conn)
+    paid = business.paid_by_work(conn, "douyin")
     last_sync_row = conn.execute("SELECT v FROM kv WHERE k='ops_last_comment_sync'").fetchone()
     last_sync = str(last_sync_row["v"]) if last_sync_row else ""
 
@@ -698,6 +703,7 @@ def build_ops_overview(conn: sqlite3.Connection, cfg: dict[str, Any] | None = No
     high_intent_replied = 0
     questions_total = 0
     converted_from_comments = 0
+    high_intent_in_crm = 0
 
     for r in leads_rows:
         wid = str(r["work_id"])
@@ -723,13 +729,13 @@ def build_ops_overview(conn: sqlite3.Connection, cfg: dict[str, Any] | None = No
             bw["highIntent"] += 1
             if r["status"] == "pending":
                 high_intent_pending += 1
-            if r["status"] in ("replied", "converted") or r["replied_at"]:
+            if r["status"] == "replied" or r["replied_at"]:
                 high_intent_replied += 1
         elif r["intent"] == "question":
             questions_total += 1
             bw["questions"] += 1
 
-        if r["replied_at"] or r["status"] in ("replied", "converted"):
+        if r["replied_at"] or r["status"] == "replied":
             bw["replied"] += 1
             tkey = str(r["template_key"] or "custom")
             ta = tpl_agg.setdefault(
@@ -747,6 +753,7 @@ def build_ops_overview(conn: sqlite3.Connection, cfg: dict[str, Any] | None = No
 
         if r["client_id"] or r["status"] == "converted":
             converted_from_comments += 1
+            high_intent_in_crm += int(r["intent"] == "high_intent")
             bw["converted"] += 1
 
         comp = check_reply_compliance(str(r["draft_reply"] or ""))
@@ -782,8 +789,11 @@ def build_ops_overview(conn: sqlite3.Connection, cfg: dict[str, Any] | None = No
         conv = bw["converted"]
         intent_per_1k = round((hi / views) * 1000, 2) if views > 0 else None
         intent_share = round((hi / sc) * 100, 1) if sc > 0 else 0.0
-        if conv > 0 or hi >= 3 or (intent_per_1k is not None and intent_per_1k >= 1.0):
-            verdict, verdict_label, verdict_cls = "keep", "高转化 · 保留复制", "good"
+        bw["receivedCents"] = paid.get(bw["workId"], 0)
+        if bw["receivedCents"]:
+            verdict, verdict_label, verdict_cls = "keep", "有实收", "good"
+        elif conv:
+            verdict, verdict_label, verdict_cls = "crm", "已入库", "accent"
         elif views >= 3000 and sc >= 5 and hi == 0:
             verdict, verdict_label, verdict_cls = "revisit", "高播低转 · 复盘钩子", "warn"
         elif hi > 0:
@@ -798,7 +808,7 @@ def build_ops_overview(conn: sqlite3.Connection, cfg: dict[str, Any] | None = No
             "verdictLabel": verdict_label,
             "verdictCls": verdict_cls,
         })
-    work_efficiency.sort(key=lambda x: (x["converted"], x["highIntent"], x["intentPer1k"] or 0.0, x["scannedComments"], x["views"]), reverse=True)
+    work_efficiency.sort(key=lambda x: (x["receivedCents"], x["converted"], x["highIntent"], x["intentPer1k"] or 0.0, x["scannedComments"], x["views"]), reverse=True)
 
     # 话术模板复盘
     template_stats = []
@@ -813,10 +823,6 @@ def build_ops_overview(conn: sqlite3.Connection, cfg: dict[str, Any] | None = No
 
     total_views = sum(int(w["views"] or 0) for w in works)
     total_scanned = len(leads_rows)
-    total_clients = len(clients_rows)
-    won_clients = sum(1 for c in clients_rows if c.get("stage") == "已成交")
-    won_amount = sum(int(c.get("amount") or 0) for c in clients_rows if c.get("stage") == "已成交")
-
     funnel = {
         "totalViews": total_views,
         "worksCount": len(works),
@@ -826,13 +832,15 @@ def build_ops_overview(conn: sqlite3.Connection, cfg: dict[str, Any] | None = No
         "highIntentReplied": high_intent_replied,
         "questions": questions_total,
         "convertedFromComments": converted_from_comments,
-        "totalClients": total_clients,
-        "wonClients": won_clients,
-        "wonAmount": won_amount,
+        "totalClients": ledger["totalClients"],
+        "wonClients": ledger["paidClients"],
+        "wonAmount": ledger["receivedCents"] / 100,
+        "receivedCents": ledger["receivedCents"],
+        "consultations": ledger["consultations"],
         "intentPer1kViews": round((high_intent_total / total_views) * 1000, 2) if total_views > 0 else None,
         "intentSharePct": round((high_intent_total / total_scanned) * 100, 1) if total_scanned > 0 else 0.0,
         "replyRatePct": round((high_intent_replied / high_intent_total) * 100, 1) if high_intent_total > 0 else 0.0,
-        "leadToClientPct": round((converted_from_comments / high_intent_total) * 100, 1) if high_intent_total > 0 else 0.0,
+        "leadToClientPct": round((high_intent_in_crm / high_intent_total) * 100, 1) if high_intent_total > 0 else 0.0,
     }
 
     ad = platform_cli.get_adapter("douyin")

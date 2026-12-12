@@ -12,7 +12,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from . import ai, config, covers, cutter, db, editroom, events, metrics, platform_cli, platforms, publisher
+from . import ai, config, cutter, db, editroom, events, metrics, platform_cli, platforms, preferences, production, publisher
 
 MOTION_TO_DENSITY = {"light": "低", "medium": "中", "heavy": "高"}
 MOTION_LABELS = {"light": "轻动效", "medium": "中等动效", "heavy": "重动效"}
@@ -120,12 +120,14 @@ def _build_agent_hint(item: dict[str, Any] | None, goals_summary: dict[str, Any]
         return f"当前产品《{title}》稿件已就绪，正在等用户拍摄原片。拿到 .mp4/.mov 路径后立刻调用 studio_ingest_video。"
     if st == "decide":
         return (
-            f"当前产品《{title}》已完成转写、A/B-roll 规划、前 3 秒 Hook 建议与 6 个标题备选，正等待用户拍板。"
-            "请向用户展示 hookCandidates（前 3 秒建议）和 titleCandidates（6 个标题），"
+            f"《{title}》正等待用户拍板。{item.get('transcriptionWarning') or ''}"
+            f"请展示已有的 {len(item.get('hookCandidates') or [])} 条原话开头与 {len(item.get('titleCandidates') or [])} 个标题，"
             "向用户确认：① 采用哪个标题（或自写）、② 前 3 秒 Hook 怎么定、③ 动效档位（light/medium/heavy）、④ 封面一句话想法，"
             "确认后调用 studio_apply_decisions，再调用 studio_produce_package。"
         )
     if st == "produce":
+        if item.get("productionError"):
+            return f"《{title}》制作未完成：{item['productionError']}。先修复再重试，不得准备发布。"
         return f"用户已完成《{title}》的拍板（标题/动效档位/封面想法已锁定），请立刻调用 studio_produce_package 渲染成片（或在 Editroom 在线时进入多轨时间轴）、出 3 比例封面并适配全平台文案。"
     if st == "edit_in_editroom":
         return (
@@ -135,7 +137,7 @@ def _build_agent_hint(item: dict[str, Any] | None, goals_summary: dict[str, Any]
         )
     if st == "approve_publish":
         return (
-            f"《{title}》的成片、封面与分平台文案已就绪！"
+            f"《{title}》所选制作任务已完成。"
             "请提示用户在 Park Studio 桌面面板预览封面/文案；若尚未填表，调用 studio_prepare_publish 启动专用 Chrome 自动填表，"
             "随后等待用户逐平台 Approve 发出，发完后调用 studio_mark_published 或 studio_archive_item 归档进复盘。"
         )
@@ -250,6 +252,7 @@ def start_item(
     )
     topic_id = int(cur.lastrowid)
 
+    pref = preferences.effective(conn)
     # 同步初始化剪辑工位（清空旧残留）
     crow = conn.execute("SELECT id FROM cut_projects ORDER BY id ASC LIMIT 1").fetchone()
     if crow:
@@ -267,6 +270,7 @@ def start_item(
             (topic_id, clean_title, ts),
         )
         cut_id = int(c2.lastrowid)
+    conn.execute("DELETE FROM kv WHERE k=?", (f"cut_plan:{cut_id}",))
     conn.execute(
         "INSERT OR REPLACE INTO kv(k, v) VALUES (?, ?)",
         (f"cut_meta:{cut_id}", json.dumps({"mode": "rough", "dropIdx": [], "pauseS": 0.8, "srtPath": "", "outputPath": "", "publishFolder": "", "videoInfo": None, "hasRealTranscript": False}, ensure_ascii=False)),
@@ -295,7 +299,7 @@ def start_item(
         "hookApproved": "",
         "titleCandidates": [],
         "pickedTitle": clean_title,
-        "motionLevel": "medium",
+        "motionLevel": pref.get("motion_level", "medium"),
         "coverInput": "",
         "covers": {},
         "awaitingHuman": True,
@@ -318,11 +322,10 @@ def _analyze_edit_and_hooks(
 ) -> dict[str, Any]:
     """调用本地 AI 判断口播/非口播、A/B-roll 切换建议，并生成 3 条前 3 秒 Hook 备选。"""
     sample = (transcript or "\n".join(f"[{l.get('ts', '00:00')}] {l.get('text', '')}" for l in lines[:40])).strip()
-    fallback_hooks = [
-        f"直接给结论版（前 3 秒）：关于「{title[:18]}」，90% 的人从第一步就做反了。",
-        f"反常识打断版（前 3 秒）：别再折腾了，其实搞定「{title[:18]}」核心就这一步。",
-        f"数字结果版（前 3 秒）：用我今天这套方法跑完「{title[:18]}」，效率直接翻倍。",
-    ]
+    # Only quoted speech can become an automatic opening cut.
+    phrases = [str(ln.get("text") or "").strip() for ln in lines
+               if 0 < float(ln.get("end") or 0) - float(ln.get("start") or 0) <= 20]
+    fallback_hooks = [t for t in phrases if t][:3]
     fallback_ab = [
         {"ts": "00:00-00:05", "roll": "A-roll", "note": "真人口播直视镜头抛出前 3 秒 Hook，配居中大字强调"},
         {"ts": "00:05-00:25", "roll": "B-roll", "note": "切录屏/界面实操演示支撑核心论点"},
@@ -334,17 +337,17 @@ def _analyze_edit_and_hooks(
     prompt = (
         "你是短视频后期导演助手。根据下面的视频标题和逐字稿，只输出严格 JSON（不要 markdown 代码块），包含：\n"
         '1. "videoStyle": "口播" 或 "非口播/录屏"\n'
-        '2. "hookCandidates": 长度为 3 的数组，给出 3 条可以直接放在视频前 3 秒的抓人开头建议（基于原稿提炼，不要编造事实）\n'
+        '2. "hookCandidates": 长度为 3 的数组，给出 3 条可以直接放在视频前 3 秒的抓人开头建议（只允许整句引用原话，不增删任何字和标点）\n'
         '3. "abRollPlan": 长度为 3-5 的数组，每项含 {"ts": "00:00-00:10", "roll": "A-roll"或"B-roll", "note": "画面与剪辑建议"}\n\n'
         f"标题：{title}\n逐字稿：\n{sample[:3500]}"
     )
     try:
-        res = ai.run_ai(prompt, cfg=cfg, timeout=55)
+        res = ai.run_prompt(prompt, cfg=cfg, timeout=55)
         raw = str(res.get("text") or "").strip()
         m = re.search(r"\{[\s\S]*\}", raw)
         if m:
             obj = json.loads(m.group(0))
-            hooks = [str(x).strip() for x in (obj.get("hookCandidates") or []) if str(x).strip()][:4]
+            hooks = [str(x).strip() for x in (obj.get("hookCandidates") or []) if str(x).strip() in phrases][:3]
             ab = obj.get("abRollPlan") if isinstance(obj.get("abRollPlan"), list) else []
             style = str(obj.get("videoStyle") or "口播").strip()
             return {
@@ -388,77 +391,53 @@ def ingest_video(
     except Exception:
         vinfo = {"width": 0, "height": 0, "fps": 0, "durationText": "", "sizeMb": round(vp.stat().st_size / (1024 * 1024), 1)}
 
-    # 2. 离线转写 + 标口误（若 skip_transcribe 或转写引擎未就绪则平滑回退用已有稿件）
-    lines: list[dict[str, Any]] = []
-    drop_idx: list[int] = []
-    srt_path = ""
-    transcript = str(item.get("script") or "").strip()
+    # 2. Cache the exact same time-coded plan read by the web editor.
+    pref = preferences.effective(conn)
+    cut_plan: dict = {}
+    warning = "已跳过转写，内置剪辑前需另导入字幕或转写。" if skip_transcribe else ""
     if not skip_transcribe:
         try:
-            tr = cutter.transcribe_video(vp, cfg=cfg)
-            lines = tr.get("lines") or []
-            drop_idx = tr.get("dropIdx") or []
-            srt_path = str(tr.get("srtPath") or "")
-            if lines:
-                transcript = "\n".join(str(l.get("text") or "") for l in lines if l.get("i") not in drop_idx)
-        except Exception:
-            pass
-
+            cut_plan = production.plan_for(vp, cfg)
+        except Exception as exc:
+            warning = f"转写失败，请重试或导入字幕。{exc}"
+    lines = cut_plan.get("lines") or []
+    drop_idx = cut_plan.get("drop") or []
+    kept = [ln for ln in lines if ln.get("i") not in drop_idx]
+    transcript = "\n".join(str(ln.get("text") or "") for ln in kept) or str(item.get("script") or "")
+    ep_id = item.get("episodeId")
+    if ep_id and item.get("videoPath") == str(vp):
+        production.ensure_editable(conn, ep_id)
+        conn.execute("UPDATE publish_episodes SET video_path='', cover_h_path='', cover_v_path='', title=?, "
+                     "publish_json=?, updated_at=? WHERE id=?",
+                     (clean_title, json.dumps({"productionState": "editing", "title": clean_title,
+                        "transcript": transcript[:6000], "platforms": {}}, ensure_ascii=False), ts, ep_id))
+    else:
+        ep_id = production.reserve(conn, clean_title)
     conn.execute(
-        "UPDATE cut_projects SET title=?, source_file=?, duration=?, lines_json=?, status='cutting', updated_at=? WHERE id=?",
-        (clean_title, str(vp), str(vinfo.get("durationText") or ""), json.dumps(lines, ensure_ascii=False), ts, cut_id),
+        """UPDATE cut_projects SET title=?, source_file=?, duration=?, lines_json=?, status='cutting',
+           hook_idx_json='[]', shots_json='[]', burn_subs=?, updated_at=? WHERE id=?""",
+        (clean_title, str(vp), str(vinfo.get("durationText") or ""), json.dumps(lines, ensure_ascii=False),
+         int(pref.get("burn_subs", True)), ts, cut_id),
     )
-    conn.execute(
-        "INSERT OR REPLACE INTO kv(k, v) VALUES (?, ?)",
-        (f"cut_meta:{cut_id}", json.dumps({
-            "mode": "rough",
-            "dropIdx": drop_idx,
-            "pauseS": 0.8,
-            "srtPath": srt_path,
-            "outputPath": "",
-            "publishFolder": "",
-            "videoInfo": vinfo,
-            "hasRealTranscript": bool(lines),
-        }, ensure_ascii=False)),
-    )
+    meta = {
+        "mode": "rough", "dropIdx": drop_idx, "pauseS": pref.get("pause_s", 0.8),
+        "aspect": "16x9" if pref.get("aspect") in ("16:9","16x9") else "keep",
+        "srtPath": "", "outputPath": "", "publishFolder": "", "videoInfo": vinfo,
+        "hasRealTranscript": bool(lines), "episodeId": ep_id,
+    }
+    for name, value in [("cut_meta", meta), ("cut_plan", cut_plan)]:
+        conn.execute("INSERT OR REPLACE INTO kv(k,v) VALUES (?,?)",
+                     (f"{name}:{cut_id}", json.dumps(value, ensure_ascii=False)))
     conn.commit()
 
-    # 3. 确保有对应的发布期次记录（用于挂载 6 标题 candidates、封面与各平台文案）
-    ep_id = item.get("episodeId")
-    if not ep_id or not publisher.get_episode(conn, int(ep_id)):
-        max_ep = conn.execute("SELECT COALESCE(MAX(episode), 40) AS m FROM publish_episodes").fetchone()["m"]
-        next_ep = int(max_ep) + 1
-        pj = {"episode": next_ep, "title": clean_title, "description": "", "tags": [], "platforms": {}}
-        cur = conn.execute(
-            """INSERT INTO publish_episodes(episode, nick, title, campaign, schedule, video_path, cover_v_path, cover_h_path, publish_json, created_at, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-            (next_ep, clean_title[:24], clean_title, f"ep{next_ep}", "", str(vp), "", "", json.dumps(pj, ensure_ascii=False), ts, ts),
-        )
-        ep_id = int(cur.lastrowid)
-        for pid in platforms.PLAT_ORDER:
-            conn.execute(
-                "INSERT OR IGNORE INTO publish_tasks(episode_id, platform, state, detail, url, screenshot_path, metrics_json, updated_at) VALUES (?,?,'planned','等待打包后填表','','','{}',?)",
-                (ep_id, pid, ts),
-            )
-        conn.commit()
-    else:
-        conn.execute("UPDATE publish_episodes SET title=?, video_path=?, updated_at=? WHERE id=?", (clean_title, str(vp), ts, int(ep_id)))
-        conn.commit()
-
     # 4. AI 规划：口播/非口播 + A/B-roll + 前 3 秒 Hook 建议 + 6 个动机标题备选
-    plan = _analyze_edit_and_hooks(clean_title, transcript, lines, cfg)
+    plan = _analyze_edit_and_hooks(clean_title, transcript, kept, cfg)
     try:
         t_res = publisher.generate_title_candidates(conn, int(ep_id), transcript=transcript, cfg=cfg)
         title_candidates = t_res.get("candidates") or []
     except Exception:
-        title_candidates = [
-            {"motive": "反差", "title": f"为什么 90% 的人都搞错了：{clean_title[:22]}", "reason": "打破直觉引发好奇", "cover_text": clean_title[:12]},
-            {"motive": "结果", "title": f"我用这套方法跑通了 {clean_title[:20]}", "reason": "直接亮出实测结果", "cover_text": "实测跑通"},
-            {"motive": "痛点", "title": f"别再走弯路了：{clean_title[:22]} 的正确做法", "reason": "直击焦虑与省时诉求", "cover_text": "别再走弯路"},
-            {"motive": "数字", "title": f"3 步讲透 {clean_title[:22]}", "reason": "结构清晰低理解成本", "cover_text": "3 步讲透"},
-            {"motive": "悬念", "title": f"做完 {clean_title[:20]} 后，我发现了最意外的一点", "reason": "制造信息差吸引点击", "cover_text": "最意外的一点"},
-            {"motive": "原题", "title": clean_title, "reason": "保留你的原始表达", "cover_text": clean_title[:12]},
-        ]
+        title_candidates = [{"motive": "原题", "title": clean_title, "reason": "AI 暂不可用，保留原题",
+                             "cover_text": clean_title[:12]}]
 
     edit_spec = editroom.build_edit_spec(
         title=clean_title,
@@ -467,7 +446,7 @@ def ingest_video(
         lines=lines,
         drop_idx=drop_idx,
         ab_roll_plan=plan["abRollPlan"],
-        hook_approved=str(item.get("hookApproved") or ""),
+        hook_approved="",
         motion_level=str(item.get("motionLevel") or "medium"),
     )
 
@@ -477,6 +456,13 @@ def ingest_video(
         "step": "decide",
         "episodeId": int(ep_id),
         "videoPath": str(vp),
+        "outputPath": "",
+        "hookApproved": "",
+        "coverInput": "",
+        "pickedTitle": clean_title,
+        "productionError": "",
+        "editEngineUsed": "",
+        "transcriptionWarning": warning,
         "videoInfo": vinfo,
         "transcript": transcript,
         "videoStyle": plan["videoStyle"],
@@ -487,18 +473,19 @@ def ingest_video(
         "awaitingHuman": True,
     })
     save_active_item(conn, item)
-    db.log_event(conn, f"EP{ep_id}", "Agent SOP", "原片预处理完成", f"{plan['videoStyle']} · 6 标题 + 3 Hook 待拍板")
+    db.log_event(conn, f"EP{ep_id}", "Agent SOP", "原片预处理完成", f"{plan['videoStyle']} · {len(title_candidates)} 标题 + {len(plan['hookCandidates'])} Hook 待拍板")
     events.BUS.publish("titles_ready", {
         "itemId": item["id"],
         "episodeId": int(ep_id),
         "route": "#pub-pack",
         "autoFocus": True,
-        "toast": f"Agent 已完成原片分析：产出前 3 秒 Hook 建议与 {len(title_candidates)} 个标题备选，等你拍板",
+        "toast": f"{warning}已准备 {len(plan['hookCandidates'])} 条开头与 {len(title_candidates)} 个标题，请确认。",
     })
     return {
         "ok": True,
         "item": item,
         "videoInfo": vinfo,
+        "transcriptionWarning": warning,
         "linesCount": len(lines),
         "droppedFillersCount": len(drop_idx),
         "videoStyle": plan["videoStyle"],
@@ -516,7 +503,7 @@ def apply_decisions(
     title: str = "",
     title_index: int | None = None,
     hook_approved: str = "",
-    motion_level: str = "medium",
+    motion_level: str = "",
     cover_input: str = "",
     edit_engine: str = "",
     cfg: dict[str, Any] | None = None,
@@ -527,7 +514,10 @@ def apply_decisions(
     if not item:
         raise ValueError("当前流水线没有在制内容，请先调用 studio_start_item 或 studio_ingest_video")
 
-    lvl = motion_level if motion_level in MOTION_TO_DENSITY else "medium"
+    if item.get("episodeId"):
+        production.ensure_editable(conn, int(item["episodeId"]))
+
+    lvl = motion_level if motion_level in MOTION_TO_DENSITY else item.get("motionLevel") or "medium"
     cands = item.get("titleCandidates") or []
     picked_title = (title or "").strip()
     picked_idx = title_index
@@ -563,6 +553,9 @@ def apply_decisions(
     conn.commit()
 
     hook_final = (hook_approved or item.get("hookApproved") or "").strip()
+    if hook_final in ("原开场", "保留原开场"):
+        hook_final = ""
+        conn.execute("UPDATE cut_projects SET hook_idx_json='[]' WHERE id=?", (item.get("cutId"),))
     eng_pref = (edit_engine or item.get("editEngine") or "").strip().lower()
     if eng_pref not in ("", "auto", "ffmpeg", "editroom"):
         eng_pref = ""
@@ -596,6 +589,7 @@ def apply_decisions(
         "coverInput": cover_text,
         "editEngine": eng_pref,
         "editSpec": updated_spec,
+        "productionError": "",
         "step": "produce",
         "awaitingHuman": False,
     })
@@ -613,7 +607,7 @@ def apply_decisions(
 def produce_package(
     conn: sqlite3.Connection,
     *,
-    burn_subs: bool = True,
+    burn_subs: bool | None = None,
     generate_covers: bool = True,
     localize_copy: bool = True,
     edit_engine: str = "",
@@ -630,9 +624,10 @@ def produce_package(
     if not item:
         raise ValueError("当前流水线没有在制内容")
 
+    if item.get("step") not in ("produce", "edit_in_editroom", "approve_publish"):
+        raise ValueError("请先确认标题与剪辑选择，再制作发布包。")
     ep_id = item.get("episodeId")
     title = item.get("pickedTitle") or item.get("title") or "未命名内容"
-    ts = db.now_iso()
     wf = str(item.get("workflow") or "talk_video")
 
     # 1. 若有原片视频且未传入成片，解析是否交棒给 Editroom（只在最后 produce 阶段介入）
@@ -690,54 +685,75 @@ def produce_package(
             "status": get_studio_status(conn, cfg),
         }
 
-    if not ep_id or not publisher.get_episode(conn, int(ep_id)):
-        max_ep = conn.execute("SELECT COALESCE(MAX(episode), 40) AS m FROM publish_episodes").fetchone()["m"]
-        next_ep = int(max_ep) + 1
-        pj = {"episode": next_ep, "title": title, "description": item.get("script") or "", "tags": [], "platforms": {}}
-        cur = conn.execute(
-            """INSERT INTO publish_episodes(episode, nick, title, campaign, schedule, video_path, cover_v_path, cover_h_path, publish_json, created_at, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-            (next_ep, title[:24], title, f"ep{next_ep}", "", output_video_path or item.get("videoPath") or "", "", "", json.dumps(pj, ensure_ascii=False), ts, ts),
-        )
-        ep_id = int(cur.lastrowid)
-        for pid in platforms.PLAT_ORDER:
-            conn.execute(
-                "INSERT OR IGNORE INTO publish_tasks(episode_id, platform, state, detail, url, screenshot_path, metrics_json, updated_at) VALUES (?,?,'planned','等待填表','','','{}',?)",
-                (ep_id, pid, ts),
-            )
-        conn.commit()
+    if wf != "text_card" and not has_video_workflow:
+        raise ValueError("视频工程缺少原片，请先导入。")
+    if not ep_id:
+        ep_id = production.reserve(conn, title, description=item.get("script") or "")
         item["episodeId"] = ep_id
-
-    output_video = (output_video_path or item.get("outputPath") or item.get("videoPath") or "").strip()
-    if output_video:
-        conn.execute(
-            "UPDATE publish_episodes SET video_path=?, updated_at=? WHERE id=?",
-            (output_video, ts, int(ep_id)),
+        save_active_item(conn, item)
+    ep_id = int(ep_id)
+    ep = production.ensure_editable(conn, ep_id)
+    output_video = ""
+    used_engine = engine_res["engine"]
+    try:
+        if has_video_workflow:
+            source = Path(item["videoPath"])
+            cid = item["cutId"]
+            row = conn.execute("SELECT * FROM cut_projects WHERE id=?", (cid,)).fetchone()
+            if not row or Path(row["source_file"]).resolve() != source.resolve():
+                raise ValueError("剪辑工位的原片已经更换，请重新导入。")
+            meta = json.loads(conn.execute("SELECT v FROM kv WHERE k=?", (f"cut_meta:{cid}",)).fetchone()[0])
+            if output_video_path:
+                out = Path(output_video_path).expanduser().resolve()
+                production.check_output(out, source)
+                output_video = str(out)
+                used_engine = "editroom" if item.get("step") == "edit_in_editroom" or item.get("editEngineUsed") == "editroom" else "external"
+                pj = {**ep["publishJson"], "productionState": "packaging", "renderKey": "",
+                      "transcript": str(item.get("transcript") or "")[:6000]}
+                publisher.pack_episode(conn, ep_id, video_path=output_video, publish_json=pj)
+            else:
+                plan_row = conn.execute("SELECT v FROM kv WHERE k=?", (f"cut_plan:{cid}",)).fetchone()
+                plan = json.loads(plan_row[0]) if plan_row else {}
+                hooks = json.loads(row["hook_idx_json"] or "[]")
+                hook = str(item.get("hookApproved") or "").strip()
+                if hook:
+                    matches = [ln["i"] for ln in plan.get("lines", []) if ln["text"].strip() == hook]
+                    if not matches:
+                        raise ValueError("开头必须来自转写原话，请选择原句或填「保留原开场」。")
+                    hooks = matches[:1]
+                landed = production.render(
+                    conn, source=source, plan=plan, title=title, episode_id=ep_id, cfg=cfg,
+                    drop=meta.get("dropIdx", []), hooks=hooks, pause_s=float(meta.get("pauseS", 0.8)),
+                    burn_subs=bool(row["burn_subs"]) if burn_subs is None else burn_subs,
+                    aspect=meta.get("aspect", "keep"),
+                )
+                output_video = landed["videoPath"]
+                meta["publishFolder"] = landed["folder"]
+                conn.execute("UPDATE cut_projects SET hook_idx_json=? WHERE id=?", (json.dumps(hooks), cid))
+            meta.update({"outputPath": output_video, "editEngine": used_engine})
+            conn.execute("INSERT OR REPLACE INTO kv(k,v) VALUES (?,?)",
+                         (f"cut_meta:{cid}", json.dumps(meta, ensure_ascii=False)))
+            conn.execute("UPDATE cut_projects SET status='done',updated_at=? WHERE id=?", (db.now_iso(), cid))
+            conn.commit()
+        cov_result, loc_result = production.package(
+            conn, ep_id, headline=item.get("coverInput") or title,
+            generate_covers=generate_covers, localize_copy=localize_copy, cfg=cfg,
         )
-        conn.commit()
-
-    cov_result: dict[str, Any] = {}
-    loc_result: dict[str, Any] = {}
-
-    if generate_covers:
-        try:
-            headline = item.get("coverInput") or title
-            cov_result = covers.generate_episode_covers(conn, int(ep_id), mode="local", headline=headline, cfg=cfg)
-        except Exception as exc:
-            cov_result = {"ok": False, "error": str(exc)}
-
-    if localize_copy:
-        try:
-            loc_result = publisher.localize_episode_copy(conn, int(ep_id), cfg=cfg)
-        except Exception as exc:
-            loc_result = {"ok": False, "error": str(exc)}
+    except Exception as exc:
+        production.state(conn, ep_id, "failed", str(exc))
+        item.update({"productionError": str(exc), "outputPath": output_video, "step": "produce",
+                     "awaitingHuman": True, "editEngineUsed": used_engine})
+        save_active_item(conn, item)
+        events.BUS.publish("package_failed", {"itemId": item["id"], "episodeId": ep_id, "toast": str(exc)})
+        raise ValueError(str(exc)) from exc
 
     ep = publisher.get_episode(conn, int(ep_id)) or {}
     pj = ep.get("publishJson") or {}
     item.update({
         "episodeId": int(ep_id),
         "outputPath": output_video,
-        "editEngineUsed": item.get("editEngineUsed") or engine_res["engine"],
+        "editEngineUsed": used_engine,
+        "productionError": "",
         "covers": {
             "v": ep.get("coverVPath") or pj.get("cover_v_path") or "",
             "h": ep.get("coverHPath") or pj.get("cover_h_path") or "",
@@ -757,7 +773,7 @@ def produce_package(
     })
     return {
         "ok": True,
-        "editEngine": engine_res,
+        "editEngine": {**engine_res, "engine": used_engine},
         "item": item,
         "episode": ep,
         "covers": cov_result,
@@ -784,27 +800,8 @@ def sync_editroom_export(
     if not item:
         raise ValueError("当前流水线没有在制内容，请先登记或导入原片")
 
-    ts = db.now_iso()
-    if item.get("cutId"):
-        meta_key = f"cut_meta:{int(item['cutId'])}"
-        row = conn.execute("SELECT v FROM kv WHERE k=?", (meta_key,)).fetchone()
-        meta: dict[str, Any] = {}
-        if row and row["v"]:
-            try:
-                meta = json.loads(row["v"]) or {}
-            except Exception:
-                meta = {}
-        meta["outputPath"] = str(out_p)
-        meta["editEngine"] = "editroom"
-        conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES (?, ?)", (meta_key, json.dumps(meta, ensure_ascii=False)))
-        conn.execute("UPDATE cut_projects SET status='done', updated_at=? WHERE id=?", (ts, int(item["cutId"])))
-        conn.commit()
-
-    item["outputPath"] = str(out_p)
-    item["editEngineUsed"] = "editroom"
-    save_active_item(conn, item)
-    db.log_event(conn, item.get("id", "SOP"), "Editroom 回流", "已接回精剪成片", out_p.name)
-
+    if item.get("step") != "edit_in_editroom" and item.get("editEngineUsed") != "editroom":
+        raise ValueError("当前工程没有等待 Editroom 回流。")
     return produce_package(
         conn,
         generate_covers=generate_covers,

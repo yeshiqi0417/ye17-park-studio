@@ -2229,8 +2229,9 @@
     });
 
     // Step 3: 渲染与落盘
-    main.querySelectorAll('[data-aspect]').forEach(b => b.onclick = () => {
+    main.querySelectorAll('[data-aspect]').forEach(b => b.onclick = async () => {
       cp.aspect = b.dataset.aspect;
+      await syncCutPatch({aspect:cp.aspect});
       PS.save();
       PS.pages.cut();
     });

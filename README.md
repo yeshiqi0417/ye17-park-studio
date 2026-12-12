@@ -8,12 +8,19 @@
 
 [![Python](https://img.shields.io/badge/python-3.11+-blue.svg)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-local-009688.svg)](https://fastapi.tiangolo.com)
-[![MCP Server](https://img.shields.io/badge/MCP-15%20Tools%20%2B%20SSE-6e40c9.svg)](#agent-first--mcp-实时联动)
+[![MCP Server](https://img.shields.io/badge/MCP-19%20Tools%20%2B%20SSE-6e40c9.svg)](#agent-first--mcp-实时联动)
 [![macOS App](https://img.shields.io/badge/macOS-WKWebView%20DMG-111111.svg)](https://github.com/zinan92/park-studio/releases/latest)
-[![Tests](https://img.shields.io/badge/tests-69%20passed-22a06b.svg)](#验证与测试)
+[![Tests](https://img.shields.io/badge/tests-95%20passed-22a06b.svg)](#验证与测试)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**开源本地、Agent-First 的多平台内容中控：把「目标 KPI → AI 日报（置顶 💰 搞钱与增长亮点）与每日增量自动转写/拆解对标库 → 单条 Item 生命周期 → 内置剪辑 / Editroom 多轨精剪桥接 → 3 比例封面与中英本地化 → 抖音官方 CLI (`v1.0.11`) 能力路由 + 12 平台并发 CDP 自动回退 → 运营转化漏斗与抖音 AI 分身控制台 → 全网真实触达复盘」收拢进本地 SQLite + 标准 MCP Server，数据 100% 留在你的硬盘。**
+**0.7.0 · 今天**　从 [今天](http://127.0.0.1:8792/#today) 进入，先处理当前这一项。任务会记住已用时间、结果和跳过原因。当天计划上限 120 分钟。专业工具仍在 [工作台](http://127.0.0.1:8792/#dashboard)。
+
+- [Wendy](http://127.0.0.1:8792/#wendy) 根据本地记录生成默认安排，外部 Agent 通过 MCP 读取简报和调整计划。资源调度可比较自做、自动化和外部团队的预计成本、净节省时间、验收条件及试做结果。候选方案不会触发外联、雇用或付款。
+- [经营](http://127.0.0.1:8792/#business) 分开记录线索、咨询和实收，按作品追踪来源。录入实收要填写支付凭证标识。同一凭证不能重复入账。
+- [发布回执](http://127.0.0.1:8792/#wendy/receipts) 区分本人确认、平台作品 ID 核实和归档。工作台服务开启且允许主动巡检时，每天 08:00 后自动采集已连接或有历史作品的启用平台，失败平台约一小时后补试一次，部分字段缺失单独标出。
+- [后台任务](http://127.0.0.1:8792/#wendy/jobs) 在重启后重跑中断的安全步骤，最多三次尝试。授权动作、安装、外部剪辑 Agent 和最终发布不会自动重放。已完成的剪辑在来源与参数一致且校验通过时可复用。
+- [剪辑偏好](http://127.0.0.1:8792/#wendy/style) 使用连续两份不同原片的一致选择。标题按最近 3–6 条已选择标题的长度和问句比例提供提示，可重置。
+- 新安装默认没有演示数据。只在隔离的演示目录使用 `PARK_STUDIO_DEMO=1`。历史演示客户需三条原始字段全部匹配才会隔离，保留在本地数据库供恢复。
 
 [官网与在线演示](https://xuanti.park-ai-intel.com/) · [Agent-First + MCP](#agent-first--mcp-实时联动) · [长什么样](#长什么样) · [核心理念](#核心理念) · [快速开始](#快速开始) · [架构](#架构) · [安全边界](#安全边界) · [API 参考](#api-参考) · [For AI Agents](#for-ai-agents)
 
@@ -34,7 +41,7 @@ fail 本地 AI CLI 报错或偶发网络波动      → 自动 3 次退避重试
 fail 尚未采集任何已发作品               → 严格零假数据，大屏与复盘页如实显示空态与采数入口
 ```
 
-Adapters: `mcp (stdio · 15 tools)` · `sse (/api/events)` · `douyin-open-cli (official CLI first)` · `editroom (MCP bridge :47920)` · `proactive-watcher (folder + 24h/72h signals)` · `gemini-api` · `agy` · `claude` · `codex` · `mlx-whisper` · `faster-whisper` · `chrome-cdp (:9333 fallback)`
+Adapters: `mcp (stdio · 19 tools)` · `sse (/api/events)` · `douyin-open-cli (official CLI first)` · `editroom (MCP bridge :47920)` · `proactive-watcher (folder + 24h/72h signals)` · `gemini-api` · `agy` · `claude` · `codex` · `mlx-whisper` · `faster-whisper` · `chrome-cdp (:9333 fallback)`
 
 ---
 
@@ -62,7 +69,7 @@ park-studio mcp config                # 查看标准 JSON / TOML 配置片段
 ## 核心理念
 
 ### 1. 目标驱动中控（Where We Intend To Go vs Where I Am Now）
-打开首页不再堆砌无关数据，而是直给三层核心视图：
+进入工作台中控可以查看三层数据：
 - **顶部双主卡**：
   - **左卡「当前推进（唯一在制产品）」**：坚持一次专注推进 **1 条**内容，从写稿 → 开拍 → 剪辑 → 打包 → 发布一路打穿；已发完的自动进复盘，放弃的进 **「流水线 · 回收站」** 支持随时恢复或一键彻底清空（Clean Slate，重启绝不复活演示数据）。
   - **右卡「目标与进度」**：自定义 **每周发布 KPI**（默认 `3 条/周`，达标变绿、未达标标出距上次发布天数）+ **过去 30 天全平台触达目标**（默认 `100 万` 播放），自动用你实测的单期均播帮你算好倒推公式（*按当前单期均触达需发几条 / 若打到 10 万均播只需发几条*）。
@@ -70,7 +77,7 @@ park-studio mcp config                # 查看标准 JSON / TOML 配置片段
 - **底部「各平台趋势」**：支持 **12 平台按需启用**（抖音、小红书、B 站、视频号、YouTube、X、公众号、TikTok、Instagram、Threads、LinkedIn、Meta），已接入平台同时展示真实粉丝与实测总播放，未接入平台安静显示「未接入」。
 
 ### 2. 工厂流水线 + 6 大极简工作台 + 3 套声明式 SOP 模板
-全站收敛为 6 个极简顶栏工作台，单条内容在写稿 / 审稿 / 剪辑 / 打包 / 发布顶部共用统一 6 工位进度条：
+专业模式保留 6 个工作台，单条内容在写稿 / 审稿 / 剪辑 / 打包 / 发布顶部共用统一 6 工位进度条：
 
 ```text
 [ 中控（总览 · 流水线/回收站） | 选题（日报/对标 · 选题与写稿） | 剪辑（剪辑工作台 · 视觉素材库） | 发布（标题封面 · 一键填表） | 运营（转化漏斗 · 评论雷达 · AI 分身） | 复盘（同龄/抖音深度分析） ]
@@ -194,7 +201,7 @@ park-studio cookies import ~/Downloads/park-cookies.json
 | 模块 | 核心能力 | 交付产物 |
 |---|---|---|
 | **中控 & 后台巡检引擎** | 唯一在制焦点卡、每周发布 KPI（默认 3 条/周）+ 30 天触达目标倒推公式、静默后台巡检（原片监听目录 `~/Movies/ParkStudio/Inbox`、每日对标同步与近 7 天新片自动转写拆解、24h/72h 爆款信号、静默护栏 `17:30–11:00`）与 **流水线 · 回收站** | 目标进度盘、Clean Slate 回收站、实时活动进度胶囊 |
-| **Agent MCP & SSE** | **15 个标准 MCP Tools**（零额外依赖 stdio）、3 套 SOP 模板、严格人机硬边界、`GET /api/events` SSE 面板实时联动 | 外部 Agent 直接驱动整条流程，面板边聊边预览 |
+| **Agent MCP & SSE** | **19 个标准 MCP Tools**（零额外依赖 stdio）、3 套 SOP 模板、严格人机硬边界、`GET /api/events` SSE 面板实时联动 | 外部 Agent 直接驱动整条流程，面板边聊边预览 |
 | **选题 · 搞钱亮点 · 自动对标** | Obsidian AI 日报（自动置顶 **💰 搞钱与增长亮点**，只抽变现金额与涨粉/播放/用户增长数字）、智能对标解析（主页/口令/单条视频反查作者 + 对标/老师分类 + 抖音雪花 ID 还原真实发布时间 + 历史归档 & 每日增量自动转写拆解）、2,656 款紧凑视觉素材库与三路审稿 | 选题卡片、口播定稿、原地拆解+逐字稿、标准工程目录 |
 | **双模式剪辑 + Editroom 桥接** | 一键粗剪（`mlx-whisper` / `faster-whisper` 转写 → 删口误/压停顿/全片最多 600 句 AI 挑连续合并 Hook → **AI 字幕错别字校对** → `-16 LUFS` 渲染 + 可选 `16:9` 无裁切适配 + 英文 `.srt`）、**最后阶段可选直连 Editroom MCP（`:47920`）装配多轨时间轴供 GUI 微调并回流成片** | `faststart` 成片 `.mp4` + 帧对齐 `editSpec` + `worktable.json` |
 | **棚拍封面工坊 + 12 平台打包与发布** | **macOS Vision (`face_quality.swift`) 自动挑高分人像帧（含录屏小窗自动裁切）+ `word_breaks.swift` 智能断行 + Codex `image_gen` 棚拍 3:4/4:3 并垫 16:9**；选标题自动同步各平台并落盘 `final/上传/文案.txt`；分平台文案支持在线编辑、一键复制与默认固定话题预设；**`PlatformCLIAdapter`（`douyin-open-cli v1.0.11`）+ 按勾选已登录平台并发 CDP 填表** | 棚拍级 3 比例封面、`文案.txt`、英文图文卡、`publish.json`、提交前存档图 |
@@ -252,7 +259,7 @@ park-studio/
 ├── src/park_studio/
 │   ├── app.py            # FastAPI 主路由（SSE / SOP / MCP / 剪辑 / 发布 / 复盘）
 │   ├── workflow.py       # 统一 SOP 状态机与 3 套声明式流程模板
-│   ├── mcp_server.py     # 标准 MCP Server（JSON-RPC 2.0 over stdio · 15 Tools + 一键安装）
+│   ├── mcp_server.py     # 标准 MCP Server（JSON-RPC 2.0 over stdio · 19 Tools + 一键安装）
 │   ├── events.py         # 线程安全 SSE Live Canvas 事件总线
 │   ├── editroom.py       # Editroom MCP 最后阶段桥接、在线探测与帧对齐 editSpec 编译
 │   ├── platform_cli.py   # 统一官方平台 CLI 能力路由层（适配 douyin-open-cli v1.0.11 → CDP 自动回退）
@@ -273,18 +280,18 @@ park-studio/
 │   └── static/           # 原生零构建前端（玻璃态下拉、实时活动进度胶囊、Web Audio 交互音效 + SSE）
 ├── desktop/macos/        # 原生 Swift WKWebView 桌面壳源码
 ├── scripts/              # 安装脚本、DMG 打包脚本、官网同步部署与 README 截图复现脚本
-└── tests/                # 69 项端到端自动化测试
+└── tests/                # 95 项自动化测试
 ```
 
 ---
 
 ## 验证与测试
 
-仓库自带 **[69 项端到端测试](tests/)**（覆盖 15 个 MCP 工具协议、SOP 状态机与 SSE 广播、Editroom 交棒、并发发布与防误触守卫、AI 日报搞钱增长亮点提取、抖音雪花 ID 真实发布日还原与每日增量自动拆解、`douyin-open-cli v1.0.11` 能力路由与运营转化漏斗、零剪映连续 Hook 合并与字幕校对、`文案.txt` 自动落盘与选标题同步、开箱内置 2,656 款视觉素材库加载、以及真实 `ffmpeg` 合成渲染）：
+仓库自带 **[95 项自动化测试](tests/)**（覆盖 19 个 MCP 工具协议、SOP 状态机与 SSE 广播、Editroom 交棒、并发发布与防误触守卫、AI 日报搞钱增长亮点提取、抖音雪花 ID 真实发布日还原与每日增量自动拆解、`douyin-open-cli v1.0.11` 能力路由与运营转化漏斗、零剪映连续 Hook 合并与字幕校对、`文案.txt` 自动落盘与选标题同步、开箱内置 2,656 款视觉素材库加载、以及真实 `ffmpeg` 合成渲染）：
 
 ```bash
 PYTHONPATH=src python3 -m pytest -v
-# ==================== 69 passed ====================
+# ==================== 95 passed ====================
 ```
 
 ---
@@ -311,7 +318,7 @@ Park Studio 原生支持 **MCP（Model Context Protocol）**，推荐外部 Agen
 
 ```yaml
 name: park-studio
-version: 0.6.1
+version: 0.7.0
 protocol: mcp-stdio-jsonrpc-2.0 + http-rest + sse
 api_base_url: http://127.0.0.1:8792
 live_events: GET /api/events
@@ -338,6 +345,10 @@ capability:
     - studio_get_inbox
     - studio_scan_proactive
     - studio_cli_adapters_status
+  - studio_daily_brief
+  - studio_plan_day
+  - studio_record_learning
+  - studio_resource_option
 install_command: bash scripts/install.sh && park-studio mcp install antigravity
 start_command: PYTHONPATH=src python3 -m park_studio.server serve --host 127.0.0.1 --port 8792
 health_check: GET /api/health
@@ -353,6 +364,6 @@ health_check: GET /api/health
 
 <div align="center">
 
-*写稿与表达归你，后期、包装、多平台分发与触达追踪交给本地 Agent — 数据 100% 留在自己的硬盘。*
+*写稿与表达归你，后期、包装、多平台分发与触达追踪交给本地 Agent — 原片与经营记录保存在本机，外部 AI 服务按配置处理输入。*
 
 </div>

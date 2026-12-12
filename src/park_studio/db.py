@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -364,9 +365,15 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
             conn.execute("ALTER TABLE benchmark_accounts ADD COLUMN last_synced_iso TEXT NOT NULL DEFAULT ''")
 
 
-def init_db(conn: sqlite3.Connection) -> None:
+def init_db(conn: sqlite3.Connection, *, demo: bool | None = None) -> None:
     conn.executescript(SCHEMA)
     _migrate_schema(conn)
+    if demo is None:
+        demo = os.environ.get("PARK_STUDIO_DEMO") == "1"
+    if not demo:
+        conn.execute("INSERT OR IGNORE INTO kv(k,v) VALUES('seed_v1_done','1')")
+        if not conn.execute("SELECT 1 FROM cut_projects").fetchone():
+            conn.execute("INSERT INTO cut_projects(episode,title,status,updated_at) VALUES(1,'','idle',?)",(now_iso(),))
     _seed_if_empty(conn)
     conn.commit()
 

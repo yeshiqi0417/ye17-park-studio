@@ -8,12 +8,14 @@
 
 [![Python](https://img.shields.io/badge/python-3.11+-blue.svg)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-local-009688.svg)](https://fastapi.tiangolo.com)
-[![MCP Server](https://img.shields.io/badge/MCP-15%20Tools%20%2B%20SSE-6e40c9.svg)](#agent-first--mcp-live-canvas)
+[![MCP Server](https://img.shields.io/badge/MCP-19%20Tools%20%2B%20SSE-6e40c9.svg)](#agent-first--mcp-live-canvas)
 [![macOS App](https://img.shields.io/badge/macOS-WKWebView%20DMG-111111.svg)](https://github.com/zinan92/park-studio/releases/latest)
-[![Tests](https://img.shields.io/badge/tests-69%20passed-22a06b.svg)](#testing)
+[![Tests](https://img.shields.io/badge/tests-95%20passed-22a06b.svg)](#testing)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**An open-source, Agent-First local Creator OS across 6 workbenches: Goal & Reach KPIs → AI Daily with pinned 💰 Money & Growth Highlights + Smart Daily Incremental Benchmark Auto-Transcribe & Teardown → Single-Item SOP → Built-in Cut / Editroom MCP Timeline Bridge → 3-Ratio Covers & ZH→EN Localization → Capability-Routed Official CLI (`douyin-open-cli v1.0.11`) + Hardened 12-Platform Concurrent CDP Fallback → Operations Conversion Funnel & Douyin AI Avatar Console → Real Cross-Platform Reach Analytics. 100% on your disk.**
+**0.7.0 · Today**　Open [Today](http://127.0.0.1:8792/#today) for a 120-minute plan. The [studio](http://127.0.0.1:8792/#dashboard) keeps all six workbenches. The new daily views currently use Chinese labels.
+
+Wendy keeps daily decisions and resource estimates. Business tracks consultations and receipted payments by post. Creator confirmation, platform verification and archiving are separate states. Local jobs retain progress after a restart and can retry interrupted processing. Publishing, spending and outreach are never replayed automatically. The configured AI provider may receive inputs. Set `PARK_STUDIO_DEMO=1` only for an isolated demo.
 
 [Official Site & Live Demo](https://xuanti.park-ai-intel.com/en/) · [Agent-First & MCP](#agent-first--mcp-live-canvas) · [Screenshots](#screenshots) · [Quick Start](#quick-start) · [Architecture](#architecture) · [Safety Boundaries](#safety-boundaries) · [API Reference](#api-reference) · [For AI Agents](#for-ai-agents)
 
@@ -34,7 +36,7 @@ fail Video upload box not found         -> Strict read-back gate marks Failed wi
 fail No published works collected yet   -> Strict zero-fake-data empty states with 1-click Sync button
 ```
 
-Adapters: `mcp (stdio · 15 tools)` · `sse (/api/events)` · `douyin-open-cli (official CLI first)` · `editroom (MCP bridge :47920)` · `proactive-watcher (folder + 24h/72h signals)` · `gemini-api` · `agy` · `claude` · `codex` · `mlx-whisper` · `faster-whisper` · `chrome-cdp (:9333 fallback)`
+Adapters: `mcp (stdio · 19 tools)` · `sse (/api/events)` · `douyin-open-cli (official CLI first)` · `editroom (MCP bridge :47920)` · `proactive-watcher (folder + 24h/72h signals)` · `gemini-api` · `agy` · `claude` · `codex` · `mlx-whisper` · `faster-whisper` · `chrome-cdp (:9333 fallback)`
 
 ---
 
@@ -178,7 +180,7 @@ Default local endpoint: `http://127.0.0.1:8792`
 
 ```bash
 PYTHONPATH=src python3 -m pytest -v
-# ==================== 69 passed ====================
+# ==================== 95 passed ====================
 ```
 
 ---
@@ -203,7 +205,7 @@ Connect via standard **MCP (stdio)** — zero extra dependencies required:
 
 ```yaml
 name: park-studio
-version: 0.6.1
+version: 0.7.0
 protocol: mcp-stdio-jsonrpc-2.0 + http-rest + sse
 api_base_url: http://127.0.0.1:8792
 live_events: GET /api/events
@@ -223,6 +225,10 @@ mcp_tools:
   - studio_get_inbox
   - studio_scan_proactive
   - studio_cli_adapters_status
+  - studio_daily_brief
+  - studio_plan_day
+  - studio_record_learning
+  - studio_resource_option
 install_command: bash scripts/install.sh && park-studio mcp install antigravity
 start_command: PYTHONPATH=src python3 -m park_studio.server serve --host 127.0.0.1 --port 8792
 health_check: GET /api/health

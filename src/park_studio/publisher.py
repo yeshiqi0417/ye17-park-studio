@@ -3,7 +3,7 @@
 核心原则：
 1. 零闭源插件依赖：全部基于本机专用 Chrome CDP (:9333) 完成文件上传、标题/正文/话题填写与提交前截图存档。
 2. 安全护栏：国内 4 家（抖音 / 小红书 / B 站 / 视频号）严格「只填不点发」，保存提交前 JPEG 截图并停留在 `awaiting_user`，由创作者亲自核对点最后一下发布。
-3. 自动取链回填：发布后扫描各平台创作者后台已发布列表，按标题前缀匹配并写回作品链接与实测播放/互动数据到 SQLite。
+3. 自动取链回填：发布后扫描各平台创作者后台已发布列表，仅通过正式作品回执核实发布，标题前缀不作为证据。
 """
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from . import ai, cdp, config, db, platform_cli, platforms, projects
+from . import ai, cdp, config, db, platform_cli, platforms, projects, receipts
 
 UPLOAD_URLS: dict[str, str] = {
     "douyin": "https://creator.douyin.com/creator-micro/content/upload",
@@ -325,15 +325,18 @@ def preflight_episode(ep: dict[str, Any], *, use_cache: bool = True, timeout_s: 
 
 
 def list_episodes(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    receipts.ensure_schema(conn)
     rows = conn.execute("SELECT * FROM publish_episodes ORDER BY episode DESC, id DESC").fetchall()
     out: list[dict[str, Any]] = []
     for r in rows:
-        tasks_rows = conn.execute("SELECT * FROM publish_tasks WHERE episode_id=?", (r["id"],)).fetchall()
+        tasks_rows = conn.execute("SELECT t.*,r.status receipt_status,r.work_id receipt_work_id FROM publish_tasks t LEFT JOIN publish_receipts r USING(episode_id, platform) WHERE t.episode_id=?", (r["id"],)).fetchall()
         tasks: dict[str, Any] = {}
         for t in tasks_rows:
             shot = t["screenshot_path"] or ""
             tasks[t["platform"]] = {
                 "state": t["state"],
+                "receiptStatus": t["receipt_status"] or "",
+                "workId": t["receipt_work_id"] or "",
                 "detail": t["detail"],
                 "url": t["url"],
                 "screenshot": shot,
@@ -651,7 +654,9 @@ def localize_episode_copy(
         )
         plat_lines.append(f'- "{pid}": 语言={lang_hint}；载体={fmt_hint}；风格={prof["style"]}')
 
+    from . import preferences
     prompt = (
+        f"{preferences.voice(conn)}\n"
         "你是一位精通中英文跨平台内容分发的资深创作者与本地化编辑。\n"
         f"原始标题：{src_title}\n"
         f"原始逐字稿 / 正文内容：\n{src_desc[:3600]}\n"
@@ -779,7 +784,9 @@ def generate_title_candidates(
     src_title = str(pj.get("title") or ep.get("title") or "").strip()
     body_txt = _resolve_episode_transcript(conn, ep, explicit=transcript)
 
+    from . import preferences
     prompt = (
+        f"{preferences.voice(conn)}\n"
         "你是顶级短视频标题与封面策划专家（遵循 dbs-title-cover-intro 原则：标题是广告，用目标观众日常大白话，绝不用「震惊/颠覆/必看/真相/秘密」等空洞词，所有数字与事实必须忠于原文绝不编造）。\n"
         f"当前主题：{src_title}\n"
         f"{f'创作者期望切入角度：{angle}' if angle else ''}\n"
@@ -891,6 +898,8 @@ def pick_title_candidate(
     )
     conn.commit()
     packed = pack_episode(conn, episode_id, publish_json=pj)
+    from . import preferences
+    preferences.record_title(conn,episode_id,picked_title)
     db.log_event(conn, f"EP{ep['episode']}", "选标题", "采用备选标题", picked_title[:36])
     return {
         "ok": True,
@@ -1058,6 +1067,22 @@ async def _focus_and_insert(
     return True
 
 
+def _check_package(ep: dict[str, Any]) -> None:
+    if (ep.get('publishJson') or {}).get('productionState') in ('editing', 'packaging', 'failed'):
+        raise ValueError("本期尚未完成成片和发布包校验，不能分发")
+
+
+def _already_sent(ep: dict[str, Any], pid: str) -> dict[str, Any] | None:
+    task = (ep.get('tasks') or {}).get(pid, {})
+    if task.get('state') in ('submitting', 'uncertain'):
+        return dict(ok=False, platform=pid, state=task['state'], reused=True,
+                    detail='投稿结果尚未核实，请先在平台核对，避免重复投稿')
+    if task.get('receiptStatus') or task.get('state') in ('published','scheduled'):
+        return dict(ok=True, platform=pid, state=task.get('state'), reused=True,
+                    detail='该平台已发布或定时，跳过重复分发', url=task.get('url',''))
+    return None
+
+
 async def fill_platform(
     conn: sqlite3.Connection,
     episode_id: int,
@@ -1084,6 +1109,10 @@ async def fill_platform(
         ep = get_episode(conn, episode_id)
     if not ep:
         raise ValueError("找不到该发布期次")
+
+    _check_package(ep)
+    if prior := _already_sent(ep, pid):
+        return {**prior, "episode": ep}
 
     cfg = cfg or config.load_config()
     ep_num = int(ep["episode"])
@@ -1135,7 +1164,8 @@ async def fill_platform(
                    ON CONFLICT(episode_id, platform) DO UPDATE SET
                      state=excluded.state, detail=excluded.detail,
                      screenshot_path=CASE WHEN excluded.screenshot_path != '' THEN excluded.screenshot_path ELSE screenshot_path END,
-                     updated_at=excluded.updated_at""",
+                     updated_at=excluded.updated_at
+                   WHERE publish_tasks.state NOT IN ('published','scheduled','submitting','uncertain')""",
                 (episode_id, pid, state, msg, shot_s, ts_now),
             )
             conn.commit()
@@ -1564,9 +1594,14 @@ async def fill_platforms_batch(
 
     cfg = cfg or config.load_config()
     ep_num = int(ep["episode"])
-    targets = [p for p in platform_ids if p in UPLOAD_URLS]
+    _check_package(ep)
+    requested = list(dict.fromkeys(p for p in platform_ids if p in UPLOAD_URLS))
+    results = {p: prior for p in requested if (prior := _already_sent(ep, p))}
+    targets = [p for p in requested if p not in results]
     if not targets:
-        return {"ok": True, "episodeId": episode_id, "results": {}, "summary": {"total": 0, "ready": 0, "reused": 0, "failed": 0}}
+        ready = sum(r["ok"] for r in results.values())
+        return {"ok": ready == len(results), "episodeId": episode_id, "results": results,
+                "summary": {"total": len(results), "ready": ready, "reused": len(results), "failed": len(results)-ready}}
 
     # 若开启流式等封面且仍有平台缺封面，后台并行启动 Park Studio 自有 covers.py 生图，不阻塞视频上传！
     bg_cover_task: asyncio.Task[Any] | None = None
@@ -1588,7 +1623,6 @@ async def fill_platforms_batch(
 
     ui_lock = asyncio.Lock()
     sem = asyncio.Semaphore(max(1, int(max_concurrent)))
-    results: dict[str, Any] = {}
 
     async def _run_one(pid: str, shared_cli: cdp.CDPClient | None) -> None:
         async with sem:
@@ -1643,13 +1677,13 @@ async def fill_platforms_batch(
 
     ready_cnt = sum(1 for r in results.values() if r.get("ok"))
     reused_cnt = sum(1 for r in results.values() if r.get("reused"))
-    failed_cnt = len(targets) - ready_cnt
+    failed_cnt = len(requested) - ready_cnt
     return {
         "ok": ready_cnt > 0 or len(targets) == 0,
         "episodeId": episode_id,
         "results": results,
         "summary": {
-            "total": len(targets),
+            "total": len(requested),
             "ready": ready_cnt,
             "reused": reused_cnt,
             "failed": failed_cnt,
@@ -1673,6 +1707,14 @@ def commit_cli_publish(
         raise ValueError("安全拦截：必须明确传入 confirmed=True（由用户确认最终视频、封面、标题与可见范围）才允许官方 CLI 提交投稿")
     if pid not in UPLOAD_URLS:
         raise ValueError(f"不支持的平台：{pid}")
+    with _DB_LOCK:
+        ep = get_episode(conn, episode_id)
+    if not ep:
+        raise ValueError("找不到该发布期次")
+
+    _check_package(ep)
+    if prior := _already_sent(ep, pid):
+        return {**prior, "episode": ep}
     cfg = cfg or config.load_config()
     ad = platform_cli.get_adapter(pid)
     if not ad:
@@ -1680,11 +1722,6 @@ def commit_cli_publish(
     tr = platform_cli.resolve_transport(pid, cfg, capability="publish")
     if tr["transport"] != "official_cli":
         raise ValueError(f"{pid} 官方 CLI 当前不可用：{tr.get('reason')}")
-
-    with _DB_LOCK:
-        ep = get_episode(conn, episode_id)
-    if not ep:
-        raise ValueError("找不到该发布期次")
 
     ep_num = int(ep["episode"])
     title, desc, tags = _copy_for_platform(ep, pid)
@@ -1697,17 +1734,33 @@ def commit_cli_publish(
     reuse_vid = str(prev_cp.get("videoId") or "") if prev_cp.get("videoFingerprint") == video_fp else ""
     reuse_img = str(prev_cp.get("imageId") or "") if prev_cp.get("coverPath") == (str(cov_path) if cov_path else "") else ""
 
-    res = ad.commit_publish(
-        title=title,
-        desc=desc,
-        tags=tags,
-        video_path=str(video_file) if video_file else "",
-        cover_path=str(cov_path) if cov_path else "",
-        private_status=int(private_status),
-        confirmed=True,
-        existing_video_id=reuse_vid,
-        existing_image_id=reuse_img,
-    )
+    # 先落库再发起外部提交。崩溃或超时后需人工核对，绝不自动二次投稿。
+    with conn:
+        claim = conn.execute("""INSERT INTO publish_tasks(episode_id,platform,state,detail,updated_at)
+            VALUES(?,?,'submitting','官方 CLI 正在提交，等待回执',?)
+            ON CONFLICT(episode_id,platform) DO UPDATE SET
+              state=excluded.state,detail=excluded.detail,updated_at=excluded.updated_at
+            WHERE publish_tasks.state NOT IN ('published','scheduled','submitting','uncertain')""",
+            (episode_id, pid, db.now_iso()))
+        if not claim.rowcount:
+            raise ValueError("该平台已提交，请先核对回执")
+    try:
+        res = ad.commit_publish(
+            title=title,
+            desc=desc,
+            tags=tags,
+            video_path=str(video_file) if video_file else "",
+            cover_path=str(cov_path) if cov_path else "",
+            private_status=int(private_status),
+            confirmed=True,
+            existing_video_id=reuse_vid,
+            existing_image_id=reuse_img,
+        )
+    except Exception:
+        with conn:
+            conn.execute("""UPDATE publish_tasks SET state='uncertain',detail='提交异常，需人工核对后再试'
+                            WHERE episode_id=? AND platform=? AND state='submitting'""", (episode_id,pid))
+        raise
     pname = platforms.PLATFORM_SPECS[pid]["name"]
     ts = db.now_iso()
     if res.get("ok"):
@@ -1718,18 +1771,15 @@ def commit_cli_publish(
             f"官方 CLI（{ad.cli_name}）投稿已提交（{'公开' if int(private_status) == 0 else '仅自己可见预览'}）"
             + (f" · item_id={res['itemId']}" if res.get("itemId") else "")
         )
-        with _DB_LOCK:
-            conn.execute(
-                """INSERT INTO publish_tasks(episode_id, platform, state, detail, url, screenshot_path, metrics_json, updated_at)
-                   VALUES (?,?,?,?,?,'','{}',?)
-                   ON CONFLICT(episode_id, platform) DO UPDATE SET
-                     state=excluded.state, detail=excluded.detail,
-                     url=CASE WHEN excluded.url != '' THEN excluded.url ELSE url END,
-                     updated_at=excluded.updated_at""",
-                (episode_id, pid, st_final, det, share_url, ts),
-            )
-            conn.commit()
-            db.log_event(conn, f"EP{ep_num}", pname, "官方 CLI 投稿已提交", det[:60])
+        if st_final == "published":
+            receipts.confirm(conn, episode_id, pid, ts, share_url, source="official_cli",
+                             submitted_id=str(res.get("itemId") or ""))
+        else:
+            with conn:
+                conn.execute("""UPDATE publish_tasks SET state=?,detail=?,url=?,updated_at=?
+                                WHERE episode_id=? AND platform=? AND state='submitting'""",
+                             (st_final,det,share_url,ts,episode_id,pid))
+        db.log_event(conn, f"EP{ep_num}", pname, "官方 CLI 投稿已提交", det[:60])
         save_platform_checkpoint(
             ep_num,
             pid,
@@ -1745,6 +1795,12 @@ def commit_cli_publish(
         )
         return {**res, "state": st_final, "detail": det, "episode": get_episode(conn, episode_id)}
 
+    error = str(res.get("error") or "")
+    state = "uncertain" if "投稿提交失败" in error or "timeout" in error.lower() else "failed"
+    with conn:
+        conn.execute("""UPDATE publish_tasks SET state=?,detail=?,updated_at=?
+                        WHERE episode_id=? AND platform=? AND state='submitting'""",
+                     (state,error[:250],ts,episode_id,pid))
     save_platform_checkpoint(
         ep_num,
         pid,
@@ -1756,7 +1812,7 @@ def commit_cli_publish(
         imageId=res.get("imageId", ""),
         error=str(res.get("error") or ""),
     )
-    return {**res, "state": "failed", "episode": get_episode(conn, episode_id)}
+    return {**res, "state": state, "episode": get_episode(conn, episode_id)}
 
 
 async def sync_platform_link(
@@ -1766,148 +1822,29 @@ async def sync_platform_link(
     *,
     cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """扫描已登录创作者后台的已发布列表，按标题前缀自动取回真实发布链接与播放数。"""
+    """复用指标采集的作品 ID，避免标题前缀相同或共享后台地址导致假发布。"""
+    from . import metrics
+
     if pid not in platforms.PLATFORM_SPECS:
         raise ValueError(f"不支持的平台：{pid}")
-    ep = get_episode(conn, episode_id)
-    if not ep:
+    if not get_episode(conn,episode_id):
         raise ValueError("找不到该发布期次")
 
-    cfg = cfg or config.load_config()
-    st = cdp.chrome_status(cfg)
-    if not st["online"]:
-        st = cdp.ensure_chrome(cfg, foreground=False)
-
-    title, _, _ = _copy_for_platform(ep, pid)
-    needle = title[:12]
-
-    found_url = ""
-    found_metrics: dict[str, int] = {}
-
-    async with cdp.CDPClient(st["ws_url"]) as client:
-        if pid == "bilibili":
-            async def scan_bili(sid: str, _tid: str) -> None:
-                nonlocal found_url, found_metrics
-                await asyncio.sleep(2.0)
-                data = await client.evaluate(
-                    sid,
-                    "fetch('/x/web/archives?status=is_pubing,pubed&pn=1&ps=10',{credentials:'include'}).then(r=>r.json()).catch(()=>null)",
-                )
-                for it in ((data or {}).get("data") or {}).get("arc_audits") or []:
-                    arc = it.get("Archive") or {}
-                    if needle and needle in str(arc.get("title") or ""):
-                        bvid = arc.get("bvid")
-                        if bvid:
-                            found_url = f"https://www.bilibili.com/video/{bvid}"
-                        stat = it.get("stat") or {}
-                        found_metrics = {"views": int(stat.get("view") or 0), "likes": int(stat.get("like") or 0)}
-                        break
-
-            await client.with_tab("https://member.bilibili.com/platform/home", scan_bili, wait_s=0.0)
-
-        elif pid == "xhs":
-            async def scan_xhs(sid: str, _tid: str) -> None:
-                nonlocal found_url, found_metrics
-                await asyncio.sleep(2.5)
-                data = await client.evaluate(
-                    sid,
-                    "fetch('/api/galaxy/creator/note/user/posted?tab=0',{credentials:'include'}).then(r=>r.json()).catch(()=>null)",
-                )
-                for n in ((data or {}).get("data") or {}).get("notes") or []:
-                    if needle and needle in str(n.get("display_title") or ""):
-                        nid = n.get("id")
-                        if nid:
-                            found_url = f"https://www.xiaohongshu.com/explore/{nid}"
-                        found_metrics = {"views": int(n.get("view_count") or 0), "likes": int(n.get("likes") or 0)}
-                        break
-
-            await client.with_tab("https://creator.xiaohongshu.com/statistics/fans-data", scan_xhs, wait_s=0.0)
-
-        elif pid == "channels":
-            async def scan_ch(sid: str, _tid: str) -> None:
-                nonlocal found_url, found_metrics
-                await asyncio.sleep(2.5)
-                data = await client.evaluate(
-                    sid,
-                    "fetch('/cgi-bin/mmfinderassistant-bin/post/post_list',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({pageSize:10,currentPage:1}),credentials:'include'}).then(r=>r.json()).catch(()=>null)",
-                )
-                for item in ((data or {}).get("data") or {}).get("list") or []:
-                    desc_t = str((item.get("desc") or {}).get("description") or "")
-                    if needle and needle in desc_t:
-                        found_url = "https://channels.weixin.qq.com/platform/post/list"
-                        found_metrics = {"views": int(item.get("readCount") or 0), "likes": int(item.get("likeCount") or 0)}
-                        break
-
-            await client.with_tab("https://channels.weixin.qq.com/platform/statistic/follower", scan_ch, wait_s=0.0)
-
-        elif pid == "x":
-            async def scan_x(sid: str, _tid: str) -> None:
-                nonlocal found_url
-                await asyncio.sleep(3.5)
-                prof = await client.evaluate(sid, "(document.querySelector('a[data-testid=AppTabBar_Profile_Link]')||{}).href||''")
-                if not prof:
-                    return
-                await client.evaluate(sid, f"(location.href={json.dumps(prof)}, 1)")
-                await asyncio.sleep(4.5)
-                hit = await client.evaluate(
-                    sid,
-                    f"""(() => {{
-                      const a = [...document.querySelectorAll('article')].find(x => (x.innerText || '').includes({json.dumps(needle)}));
-                      const t = a && a.querySelector('time');
-                      return t && t.parentElement ? t.parentElement.href : '';
-                    }})()""",
-                )
-                if hit:
-                    found_url = str(hit)
-
-            await client.with_tab("https://x.com/home", scan_x, wait_s=0.0)
-
-        elif pid == "youtube":
-            async def scan_yt(sid: str, _tid: str) -> None:
-                nonlocal found_url
-                await asyncio.sleep(4.0)
-                href = str(await client.evaluate(sid, "location.href") or "")
-                import re as _re
-
-                m = _re.search(r"/channel/([^/?]+)", href)
-                if not m:
-                    return
-                await client.evaluate(sid, f"(location.href='https://studio.youtube.com/channel/{m.group(1)}/videos/upload',1)")
-                await asyncio.sleep(5.0)
-                hit = await client.evaluate(
-                    sid,
-                    f"""(() => {{
-                      const row = [...document.querySelectorAll('ytcp-video-row')].find(r => (r.innerText || '').includes({json.dumps(needle)}));
-                      const a = row && row.querySelector('a[href*="/video/"]');
-                      return a ? 'https://youtu.be/' + a.href.split('/video/')[1].split('/')[0] : '';
-                    }})()""",
-                )
-                if hit:
-                    found_url = str(hit)
-
-            await client.with_tab("https://studio.youtube.com/", scan_yt, wait_s=0.0)
-
-    pname = platforms.PLATFORM_SPECS[pid]["name"]
-    if found_url:
-        ts = db.now_iso()
-        conn.execute(
-            """INSERT INTO publish_tasks(episode_id, platform, state, detail, url, screenshot_path, metrics_json, updated_at)
-               VALUES (?,?, 'published', '已从创作者后台自动取回作品链接', ?, '', ?, ?)
-               ON CONFLICT(episode_id, platform) DO UPDATE SET
-                 state='published', detail=excluded.detail, url=excluded.url, metrics_json=excluded.metrics_json, updated_at=excluded.updated_at""",
-            (episode_id, pid, found_url, json.dumps(found_metrics, ensure_ascii=False), ts),
-        )
-        conn.commit()
-        db.log_event(conn, f"EP{ep['episode']}", pname, "自动取链成功", found_url)
-        return {"ok": True, "found": True, "url": found_url, "metrics": found_metrics, "episode": get_episode(conn, episode_id)}
-
-    db.log_event(conn, f"EP{ep['episode']}", pname, "自动取链", f"后台暂未匹配到「{needle}」")
-    return {
-        "ok": True,
-        "found": False,
-        "reason": f"{pname}后台暂未匹配到含「{needle}」的新作品（刚点发可能有 1-3 分钟延迟，也可直接手动贴链确认）",
-        "episode": get_episode(conn, episode_id),
-    }
+    current = receipts.get(conn,episode_id,pid)
+    reason = "没有唯一作品回执，请在平台核实后手动确认或绑定作品"
+    if not current or current['status'] != 'verified':
+        if pid in metrics.COLLECTORS:
+            result = await metrics.collect_all_works(conn, cfg=cfg, target_platforms=[pid])
+            reason = (result['platforms'].get(pid) or {}).get('error') or reason
+        else:
+            reason = "该平台不支持作品自动采集，请手动贴链确认"
+        current = receipts.get(conn,episode_id,pid)
+    ep = get_episode(conn,episode_id)
+    if not current or current['status'] != 'verified':
+        return dict(ok=True,found=False,episode=ep,reason=reason)
+    work = conn.execute("SELECT views,likes FROM platform_works WHERE platform=? AND work_id=?",
+                        (pid,current['workId'])).fetchone()
+    return dict(ok=True,found=True,url=current['url'],workId=current['workId'],metrics=dict(work or {}),episode=ep)
 
 
 def mark_platform(
@@ -1925,6 +1862,18 @@ def mark_platform(
     if not ep:
         raise ValueError("找不到该发布期次")
     ts = db.now_iso()
+    if state == 'published':
+        existing = receipts.get(conn, episode_id, pid)
+        receipts.confirm(conn, episode_id, pid, (existing or {}).get('publishedAt') or ts, url.strip())
+        receipts.reconcile(conn)
+        db.log_event(conn, f"EP{ep['episode']}", platforms.PLATFORM_SPECS[pid]["name"], "确认发布", state)
+        return {"ok": True, "episode": get_episode(conn, episode_id)}
+    if (ep["tasks"].get(pid) or {}).get('state') == 'published' or receipts.get(conn, episode_id, pid):
+        raise ValueError("该平台已有发布回执，不能重置为待发布")
+    if state not in ('planned','scheduled','skipped','failed','awaiting_user'):
+        raise ValueError("不支持的任务状态")
+    if url and not receipts._url(url):
+        raise ValueError("请填写有效的作品链接")
     det = detail.strip() or ("已人工确认发布" if state == "published" else "已更新状态")
     conn.execute(
         """INSERT INTO publish_tasks(episode_id, platform, state, detail, url, screenshot_path, metrics_json, updated_at)

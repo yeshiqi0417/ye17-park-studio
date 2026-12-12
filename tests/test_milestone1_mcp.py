@@ -6,7 +6,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from park_studio import app as app_mod, config, covers, events, mcp_server, publisher, workflow
+from park_studio import app as app_mod, config, covers, cutter, platforms, events, mcp_server, publisher, workflow
 
 
 def test_m1_workflow_sop_end_to_end_and_sse_events(tmp_path: Path, monkeypatch) -> None:
@@ -51,12 +51,12 @@ def test_m1_workflow_sop_end_to_end_and_sse_events(tmp_path: Path, monkeypatch) 
     monkeypatch.setattr(
         covers,
         "generate_episode_covers",
-        lambda conn, ep_id, mode="local", headline="", cfg=None: {"ok": True, "headline": headline},
+        lambda conn, ep_id, mode="local", headline="", cfg=None: {"ok": True, "headline": headline, "covers": fake_covers},
     )
     monkeypatch.setattr(
         publisher,
         "localize_episode_copy",
-        lambda conn, ep_id, cfg=None: {"ok": True, "localized": 7},
+        lambda conn, ep_id, cfg=None: {"ok": True, "localized": len(platforms.PLAT_ORDER), "platforms": {pid: {"description": "分平台文案"} for pid in platforms.PLAT_ORDER}},
     )
 
     # 1. 初始状态：3 套 SOP 模板
@@ -75,10 +75,24 @@ def test_m1_workflow_sop_end_to_end_and_sse_events(tmp_path: Path, monkeypatch) 
 
     # 3. 交入原片视频 → 自动出前 3 秒 Hook 建议、A/B-roll 与 6 标题 candidates
     raw_mp4 = tmp_path / "talk_raw.mp4"
+    fake_covers = {}
+    for ratio in ("cover_v", "cover_h", "cover_169"):
+        cover = tmp_path / (ratio + ".png")
+        cover.write_bytes(b"mock-cover")
+        fake_covers[ratio] = str(cover)
+    monkeypatch.setattr(cutter, "probe_video", lambda _p: {"duration": 3, "width": 320, "height": 240, "fps": 30})
     raw_mp4.write_bytes(b"ftypmp42moov0000mdat0000")
+    monkeypatch.setattr(cutter, "transcribe_video", lambda *a, **kw: {
+        "segments": [{"start": 0., "end": 3., "text": "前 3 秒钩子 A", "words": []}],
+    })
+    def fake_render(source, plan, out, **options):
+        assert options["hooks"] == [plan["lines"][0]["i"]]
+        out.write_bytes(b"rendered-output")
+        return {"file": str(out)}
+    monkeypatch.setattr(cutter, "render_rough_cut", fake_render)
     r_ing = client.post("/api/workflow/ingest-video", json={
         "video_path": str(raw_mp4),
-        "skip_transcribe": True,
+        "skip_transcribe": False,
     })
     assert r_ing.status_code == 200
     ing = r_ing.json()
@@ -106,6 +120,8 @@ def test_m1_workflow_sop_end_to_end_and_sse_events(tmp_path: Path, monkeypatch) 
     r_prod = client.post("/api/workflow/produce", json={})
     assert r_prod.status_code == 200
     assert r_prod.json()["item"]["step"] == "approve_publish"
+    assert Path(r_prod.json()["episode"]["videoPath"]).read_bytes() == b"rendered-output"
+    assert r_prod.json()["episode"]["id"] == ing["item"]["episodeId"]
     assert any(e["type"] == "package_ready" for e in fired)
 
     # 6. 归档清零 → 回到 Clean Slate

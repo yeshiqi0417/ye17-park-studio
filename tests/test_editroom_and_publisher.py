@@ -10,7 +10,7 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 
-from park_studio import app as app_mod, config, covers, db, editroom, mcp_server, publisher, workflow
+from park_studio import app as app_mod, config, covers, cutter, platforms, db, editroom, mcp_server, publisher, workflow
 
 
 # ── 块 A：Editroom 引擎解析、帧对齐 editSpec、最后阶段交棒与成片回流 ──
@@ -97,15 +97,21 @@ def test_workflow_editroom_final_stage_handoff_and_export_sync(tmp_path: Path, m
     monkeypatch.setattr(
         covers,
         "generate_episode_covers",
-        lambda conn, ep_id, mode="local", headline="", cfg=None: (cover_calls.append(headline) or {"ok": True, "headline": headline}),
+        lambda conn, ep_id, mode="local", headline="", cfg=None: (cover_calls.append(headline) or {"ok": True, "headline": headline, "covers": fake_covers}),
     )
     monkeypatch.setattr(
         publisher,
         "localize_episode_copy",
-        lambda conn, ep_id, cfg=None: {"ok": True, "localized": 5},
+        lambda conn, ep_id, cfg=None: {"ok": True, "localized": len(platforms.PLAT_ORDER), "platforms": {pid: {"description": "分平台文案"} for pid in platforms.PLAT_ORDER}},
     )
 
     raw_mp4 = tmp_path / "raw.mp4"
+    fake_covers = {}
+    for ratio in ("cover_v", "cover_h", "cover_169"):
+        cover = tmp_path / (ratio + ".png")
+        cover.write_bytes(b"mock-cover")
+        fake_covers[ratio] = str(cover)
+    monkeypatch.setattr(cutter, "probe_video", lambda _p: {"duration": 3, "width": 320, "height": 240, "fps": 30})
     raw_mp4.write_bytes(b"ftypmp42moov0000mdat0000")
 
     # 1. ingest_video：产出 editSpec，但停在 decide，绝不提前调 Editroom
