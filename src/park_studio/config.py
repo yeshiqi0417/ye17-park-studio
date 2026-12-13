@@ -58,6 +58,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "tiktok":    {"lang": "en", "format": "image_text"},
     },
     "obsidianPath": "~/Documents/Obsidian",
+    "parkOsDir": "",                # 个人操作系统正本目录（如 ~/Desktop/Park/Park OS，内含 Park OS.md / Loop Design.md / Wendy.md）
+    "wendyDocPath": "",             # 可选：单独覆写 Wendy.md 路径（留空则读取 parkOsDir/Wendy.md）
+    "loopDesignDocPath": "",        # 可选：单独覆写 Loop Design.md 路径（留空则读取 parkOsDir/Loop Design.md）
+    "parkOsDocPath": "",            # 可选：单独覆写 Park OS.md 路径（留空则读取 parkOsDir/Park OS.md）
+    "originalOutputDir": "",        # 主动创作原始内容目录（如 ~/Desktop/Park/Original Output，优先于旧软链）
+    "externalWritingRoot": "",      # 兼容别名：等价于 originalOutputDir
+    "transcriptDir": "",            # 每日对话与转写记录目录（如 ~/Desktop/Park/Transcript）
     "newsletterItemsPath": "",
     "obsidianFolders": {
         "newsletter": "006_ai daily newsletter",

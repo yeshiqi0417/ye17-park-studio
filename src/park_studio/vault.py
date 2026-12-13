@@ -572,12 +572,40 @@ def read_newsletter_item(day: str | None, item_id: str, *, cfg: dict[str, Any] |
     return None
 
 
-def _scan_dir(root: Path, sub: Path, tag: str, limit: int = 25) -> list[dict[str, Any]]:
+def _external_roots(cfg: dict[str, Any]) -> dict[str, Path]:
+    """Explicitly configured external read-only roots (independent of legacy Obsidian symlinks)."""
+    out: dict[str, Path] = {}
+    mapping = (
+        ("Original Output", cfg.get("originalOutputDir") or cfg.get("externalWritingRoot")),
+        ("Transcript", cfg.get("transcriptDir")),
+        ("Park OS", cfg.get("parkOsDir")),
+    )
+    for label, raw in mapping:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        p = Path(s).expanduser()
+        if p.is_dir():
+            out[label] = p.resolve()
+    return out
+
+
+def _scan_dir(
+    root: Path,
+    sub: Path,
+    tag: str,
+    limit: int = 25,
+    *,
+    rel_prefix: str = "",
+) -> list[dict[str, Any]]:
     if not sub.is_dir():
         return []
     files: list[Path] = []
     for p in sub.rglob("*.md"):
-        if any(part in SKIP_DIRS or part.startswith(".") for part in p.relative_to(sub).parts):
+        if p.is_symlink():
+            continue
+        rel_parts = p.relative_to(sub).parts
+        if any(part in SKIP_DIRS or part.startswith(".") or part.startswith("_") for part in rel_parts[:-1]):
             continue
         if p.name.startswith("_") or p.name.lower() == "readme.md":
             continue
@@ -592,7 +620,7 @@ def _scan_dir(root: Path, sub: Path, tag: str, limit: int = 25) -> list[dict[str
             continue
         meta, body = parse_frontmatter(raw)
         stat = p.stat()
-        rel = str(p.relative_to(root))
+        rel = f"{rel_prefix}/{p.relative_to(sub)}" if rel_prefix else str(p.relative_to(root))
         url = meta.get("url") or meta.get("source") or ""
         if url and not re.match(r"^https?://", url):
             url = ""
@@ -612,30 +640,69 @@ def _scan_dir(root: Path, sub: Path, tag: str, limit: int = 25) -> list[dict[str
     return out
 
 
+def _count_md(d: Path) -> int:
+    if not d.is_dir():
+        return 0
+    return sum(
+        1
+        for p in d.rglob("*.md")
+        if not p.is_symlink()
+        and not any(part in SKIP_DIRS or part.startswith(".") or part.startswith("_") for part in p.relative_to(d).parts[:-1])
+        and not p.name.startswith("_")
+        and p.name.lower() != "readme.md"
+    )
+
+
 def vault_status(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     cfg = cfg or config.load_config()
     root = Path(str(cfg.get("obsidianPath") or "")).expanduser()
     exists = root.is_dir()
     folders = cfg.get("obsidianFolders") or {}
+    ext = _external_roots(cfg)
     counts: dict[str, int] = {}
     if exists:
         for key, rel in folders.items():
-            d = root / rel
-            counts[key] = sum(1 for p in d.rglob("*.md") if not p.name.startswith("_") and p.name.lower() != "readme.md") if d.is_dir() else 0
+            if key == "writing" and "Original Output" in ext:
+                counts[key] = _count_md(ext["Original Output"])
+            else:
+                counts[key] = _count_md(root / rel)
+    elif "Original Output" in ext:
+        counts["writing"] = _count_md(ext["Original Output"])
+    if "Transcript" in ext:
+        counts["transcript"] = _count_md(ext["Transcript"])
+    if "Park OS" in ext:
+        counts["parkOs"] = _count_md(ext["Park OS"])
     return {
         "path": str(root),
-        "mounted": exists,
+        "mounted": exists or bool(ext),
         "counts": counts,
+        "externalRoots": {k: str(v) for k, v in ext.items()},
     }
 
 
 def scan_bucket(bucket: str, *, limit: int = 20, cfg: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     cfg = cfg or config.load_config()
     root = Path(str(cfg.get("obsidianPath") or "")).expanduser()
-    if not root.is_dir():
-        return []
+    ext = _external_roots(cfg)
     folders = cfg.get("obsidianFolders") or {}
 
+    if bucket == "writing":
+        if "Original Output" in ext:
+            return _scan_dir(ext["Original Output"], ext["Original Output"], "原始输出", limit=limit, rel_prefix="Original Output")
+        if root.is_dir():
+            items = _scan_dir(root, root / folders.get("writing", "003_park原始输出"), "原始输出", limit=limit)
+            return items if items else _scan_dir(root, root, "Obsidian", limit=limit)
+        return []
+    if bucket == "transcript":
+        if "Transcript" in ext:
+            return _scan_dir(ext["Transcript"], ext["Transcript"], "每日原话", limit=limit, rel_prefix="Transcript")
+        return []
+    if bucket == "park_os":
+        if "Park OS" in ext:
+            return _scan_dir(ext["Park OS"], ext["Park OS"], "Park OS", limit=limit, rel_prefix="Park OS")
+        return []
+    if not root.is_dir():
+        return []
     if bucket == "newsletter":
         return _scan_dir(root, root / folders.get("newsletter", "006_ai daily newsletter"), "AI 日报", limit=limit)
     if bucket == "saved":
@@ -643,21 +710,48 @@ def scan_bucket(bucket: str, *, limit: int = 20, cfg: dict[str, Any] | None = No
         b = _scan_dir(root, root / folders.get("clippings", "002_clippings"), "剪藏", limit=limit)
         merged = sorted(a + b, key=lambda x: x["date"], reverse=True)
         return merged[:limit]
-    if bucket == "writing":
-        items = _scan_dir(root, root / folders.get("writing", "003_park原始输出"), "原始输出", limit=limit)
-        if not items:
-            items = _scan_dir(root, root, "Obsidian", limit=limit)
-        return items
     if bucket == "kline":
         return _scan_dir(root, root / folders.get("kline", "007_kline daily newsletter"), "K 线日报", limit=limit)
     return _scan_dir(root, root, "Obsidian", limit=limit)
 
 
+def _is_external_writing(root: Path, relative: Path, cfg: dict[str, Any]) -> bool:
+    """Backwards-compat check for legacy symlinked writing folder inside Obsidian root."""
+    dest = cfg.get("originalOutputDir") or cfg.get("externalWritingRoot")
+    folder = (cfg.get("obsidianFolders") or {}).get("writing", "003_park原始输出")
+    if not dest or not folder or Path(folder).name != folder or folder in (".", ".."):
+        return False
+    if relative.is_absolute() or ".." in relative.parts or relative.parts[:1] != (folder,):
+        return False
+    allowed = Path(str(dest)).expanduser().resolve()
+    return ((root / folder).is_symlink() and (root / folder).resolve() == allowed
+            and (root / relative).resolve().is_relative_to(allowed))
+
+
 def read_note(rel_path: str, *, cfg: dict[str, Any] | None = None) -> dict[str, Any] | None:
     cfg = cfg or config.load_config()
+    rel = Path(rel_path)
+    if rel.is_absolute() or ".." in rel.parts:
+        return None
+    ext = _external_roots(cfg)
+    if rel.parts and rel.parts[0] in ext and len(rel.parts) >= 2:
+        base = ext[rel.parts[0]]
+        target = (base / Path(*rel.parts[1:])).resolve()
+        if not target.is_file() or target.suffix.lower() != ".md" or not target.is_relative_to(base):
+            return None
+        meta, body = parse_frontmatter(target.read_text(encoding="utf-8", errors="replace"))
+        return {
+            "file": rel_path,
+            "title": _title_of(target, body, meta),
+            "body": body,
+            "words": len(re.sub(r"\s+", "", body)),
+        }
+
     root = Path(str(cfg.get("obsidianPath") or "")).expanduser().resolve()
     target = (root / rel_path).resolve()
-    if not str(target).startswith(str(root)) or not target.is_file():
+    if not target.is_file():
+        return None
+    if not target.is_relative_to(root) and not (_is_external_writing(root, rel, cfg) and target.suffix.lower() == ".md"):
         return None
     meta, body = parse_frontmatter(target.read_text(encoding="utf-8", errors="replace"))
     return {
@@ -672,37 +766,57 @@ KB_SKIP_PREFIXES = (".", "_secrets", "_archive", "_bot_export", "_scripts", "_in
 
 
 def list_kb_folders(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    """列出用户 Obsidian 知识库根目录下所有真实可见文件夹、笔记数与 AI 启用状态。"""
+    """列出本地知识库文件夹（含直连的 Park OS / Original Output / Transcript 与 Obsidian 目录）。"""
     cfg = cfg or config.load_config()
     root = Path(str(cfg.get("obsidianPath") or "")).expanduser()
-    if not root.is_dir():
+    ext = _external_roots(cfg)
+    if not root.is_dir() and not ext:
         return {"path": str(root), "mounted": False, "totalNotes": 0, "folders": []}
     enabled_cfg = cfg.get("kbEnabledFolders") or []
     enabled_set = set(enabled_cfg) if isinstance(enabled_cfg, list) and enabled_cfg else None
 
     folders: list[dict[str, Any]] = []
     total_notes = 0
-    for child in sorted(root.iterdir(), key=lambda p: p.name):
-        if not child.is_dir():
-            continue
-        name = child.name
-        if any(name.startswith(pref) for pref in KB_SKIP_PREFIXES) or name in SKIP_DIRS:
-            continue
-        cnt = sum(
-            1
-            for p in child.rglob("*.md")
-            if not any(part.startswith(".") or part in SKIP_DIRS for part in p.relative_to(child).parts)
-            and not p.name.startswith("_")
-            and p.name.lower() != "readme.md"
-        )
+    seen_resolved: set[Path] = set()
+
+    # First-class explicitly configured roots (Original Output, Transcript, Park OS)
+    for label, ext_path in ext.items():
+        cnt = _count_md(ext_path)
         if cnt == 0:
             continue
+        seen_resolved.add(ext_path)
         total_notes += cnt
         folders.append({
-            "name": name,
+            "name": label,
             "count": cnt,
-            "enabled": True if enabled_set is None else (name in enabled_set),
+            "enabled": True if enabled_set is None else (label in enabled_set),
+            "source": "external",
+            "path": str(ext_path),
         })
+
+    if root.is_dir():
+        for child in sorted(root.iterdir(), key=lambda p: p.name):
+            if not child.is_dir():
+                continue
+            name = child.name
+            if any(name.startswith(pref) for pref in KB_SKIP_PREFIXES) or name in SKIP_DIRS:
+                continue
+            try:
+                resolved_child = child.resolve()
+            except OSError:
+                continue
+            # Avoid duplicating folders that are compatibility symlinks to an already-mounted external root
+            if resolved_child in seen_resolved:
+                continue
+            cnt = _count_md(child)
+            if cnt == 0:
+                continue
+            total_notes += cnt
+            folders.append({
+                "name": name,
+                "count": cnt,
+                "enabled": True if enabled_set is None else (name in enabled_set),
+            })
     return {"path": str(root), "mounted": True, "totalNotes": total_notes, "folders": folders}
 
 
@@ -713,25 +827,32 @@ def scan_kb_folder(
     limit: int = 50,
     cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """按指定 Obsidian 文件夹（或全库关键词）列出知识库笔记。"""
+    """按指定文件夹（支持直连 Original Output / Transcript / Park OS 与 Obsidian 目录）列出知识库笔记。"""
     cfg = cfg or config.load_config()
     root = Path(str(cfg.get("obsidianPath") or "")).expanduser()
-    if not root.is_dir():
+    ext = _external_roots(cfg)
+    if not root.is_dir() and not ext:
         return {"folder": folder, "items": []}
     qq = q.strip().lower()
     if folder:
-        sub = (root / folder).resolve()
-        if root.resolve() not in sub.parents or not sub.is_dir():
-            return {"folder": folder, "items": []}
-        items = _scan_dir(root, sub, folder, limit=120 if qq else limit)
+        if folder in ext:
+            items = _scan_dir(ext[folder], ext[folder], folder, limit=120 if qq else limit, rel_prefix=folder)
+        else:
+            sub = root / folder
+            if not root.is_dir() or not sub.is_dir() or Path(folder).name != folder or (root.resolve() not in sub.resolve().parents and not _is_external_writing(root, Path(folder), cfg)):
+                return {"folder": folder, "items": []}
+            items = _scan_dir(root, sub, folder, limit=120 if qq else limit)
     else:
-        # 聚合所有启用的知识库文件夹
         meta = list_kb_folders(cfg)
         items = []
         for f in meta["folders"]:
             if not f["enabled"]:
                 continue
-            items.extend(_scan_dir(root, root / f["name"], f["name"], limit=20))
+            fname = f["name"]
+            if fname in ext:
+                items.extend(_scan_dir(ext[fname], ext[fname], fname, limit=20, rel_prefix=fname))
+            elif root.is_dir():
+                items.extend(_scan_dir(root, root / fname, fname, limit=20))
         items.sort(key=lambda x: x["date"], reverse=True)
     if qq:
         items = [it for it in items if qq in f"{it['title']} {it['excerpt']} {it['tag']} {it['author']}".lower()]

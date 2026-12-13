@@ -550,6 +550,7 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
                 "newsletter": vault.scan_bucket("newsletter", limit=15, cfg=cfg),
                 "saved": vault.scan_bucket("saved", limit=25, cfg=cfg),
                 "writing": vault.scan_bucket("writing", limit=25, cfg=cfg),
+                "transcript": vault.scan_bucket("transcript", limit=20, cfg=cfg),
                 "kline": vault.scan_bucket("kline", limit=10, cfg=cfg),
             },
             "topics": topics,
@@ -1217,7 +1218,7 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
 
     @app.get("/api/ceo")
     def api_ceo_overview() -> dict[str, Any]:
-        return ceo_loop.get_ceo_overview(conn)
+        return ceo_loop.get_ceo_overview(conn, cfg=config.load_config())
 
     @app.post("/api/ceo/logs")
     def api_ceo_log_append(req: dict[str, Any]) -> dict[str, Any]:
@@ -1230,7 +1231,7 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
                 slot_time=str(req.get("slotTime") or ""),
                 log_date=str(req.get("logDate") or ""),
             )
-            return {"ok": True, "item": row, "ceo": ceo_loop.get_ceo_overview(conn)}
+            return {"ok": True, "item": row, "ceo": ceo_loop.get_ceo_overview(conn, cfg=config.load_config())}
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -2476,14 +2477,15 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
 
     @app.post("/api/ai/wendy")
     def ai_wendy(req: AIRequest) -> dict[str, Any]:
+        cfg = config.load_config()
         topics_cnt = conn.execute("SELECT COUNT(*) FROM topics WHERE trash=0").fetchone()[0]
+        system_prompt = ceo_loop.build_wendy_system_prompt(conn, cfg=cfg)
         prompt = (
-            f"你是 Park Studio 的本地内容助理 Wendy。回答简洁务实、像一起干活的搭档，不超过 120 字。\n"
-            f"{_positioning_text()}\n当前选题池 {topics_cnt} 条，Obsidian 路径：{config.load_config().get('obsidianPath')}。\n"
+            f"{_positioning_text()}\n当前选题池 {topics_cnt} 条。\n"
             f"用户问：{req.prompt}"
         )
         try:
-            res = ai.run_prompt(prompt)
+            res = ai.run_prompt(prompt, system=system_prompt, cfg=cfg)
         except ai.AIError as exc:
             raise HTTPException(502, str(exc)) from exc
         return {"reply": res["text"], "backend": res["backend"], "model": res["model"]}

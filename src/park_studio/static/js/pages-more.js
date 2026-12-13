@@ -204,6 +204,18 @@
             </div>
           </div>
           <div>
+            <label class="sub" style="display:block;margin-bottom:4px">Park OS 正本目录（只读 · 直接读取 Wendy.md / Loop Design.md / Park OS.md）</label>
+            <input type="text" id="parkOsDirIn" class="mono" value="${PS.esc(s.parkOsDir || '')}" placeholder="~/Desktop/Park/Park OS">
+          </div>
+          <div>
+            <label class="sub" style="display:block;margin-bottom:4px">Original Output 目录（主动创作原始内容，优先于旧软链）</label>
+            <input type="text" id="origOutDirIn" class="mono" value="${PS.esc(s.originalOutputDir || s.externalWritingRoot || '')}" placeholder="~/Desktop/Park/Original Output">
+          </div>
+          <div>
+            <label class="sub" style="display:block;margin-bottom:4px">Transcript 目录（每日自然对话与转写记录，只读）</label>
+            <input type="text" id="transcriptDirIn" class="mono" value="${PS.esc(s.transcriptDir || '')}" placeholder="~/Desktop/Park/Transcript">
+          </div>
+          <div>
             <label class="sub" style="display:block;margin-bottom:4px">统一视频工程根目录（定稿自动建目录 / 打包自动扫描）</label>
             <div class="row" style="gap:6px">
               <input type="text" id="projRootIn" class="grow" value="${PS.esc(s.projectRoot || '~/Movies/ParkStudio')}">
@@ -565,6 +577,10 @@
       s.cutAgentCmd = main.querySelector('#cutCmdIn').value.trim();
       s.cutAgentAllowExec = !!main.querySelector('#cutAllowExecIn')?.checked;
       s.obsidianPath = main.querySelector('#obPath').value.trim();
+      s.parkOsDir = main.querySelector('#parkOsDirIn')?.value.trim() || '';
+      s.originalOutputDir = main.querySelector('#origOutDirIn')?.value.trim() || '';
+      s.externalWritingRoot = s.originalOutputDir;
+      s.transcriptDir = main.querySelector('#transcriptDirIn')?.value.trim() || '';
       s.projectRoot = main.querySelector('#projRootIn').value.trim();
       s.transcribeEngine = main.querySelector('#trEng').value;
       try {
@@ -580,6 +596,10 @@
           cutAgentCmd: s.cutAgentCmd,
           cutAgentAllowExec: s.cutAgentAllowExec,
           obsidianPath: s.obsidianPath,
+          parkOsDir: s.parkOsDir,
+          originalOutputDir: s.originalOutputDir,
+          externalWritingRoot: s.originalOutputDir,
+          transcriptDir: s.transcriptDir,
           projectRoot: s.projectRoot,
           transcribeEngine: s.transcribeEngine,
         });
@@ -732,7 +752,7 @@
     const folders = kb.folders || [];
     if (kbFolder && !folders.some(f => f.name === kbFolder)) kbFolder = '';
     if (!kbFolder && !kbQuery && folders.length) {
-      kbFolder = (folders.find(f => /原始输出|writing|定位/i.test(f.name)) || folders[0]).name;
+      kbFolder = (folders.find(f => /^Original Output$/i.test(f.name)) || folders.find(f => /原始输出|writing|Park OS|定位/i.test(f.name)) || folders[0]).name;
     }
 
     let notes = [];

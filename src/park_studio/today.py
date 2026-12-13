@@ -64,6 +64,12 @@ class TaskSpec(BaseModel):
     detail: str = Field(min_length=1, max_length=600)
     minutes: int = Field(ge=1, le=120)
     action: Literal[
+        "#ceo",
+        "#ceo/resources",
+        "#ceo/notes",
+        "#ceo/receipts",
+        "#ceo/jobs",
+        "#ceo/style",
         "#wendy",
         "#wendy/resources",
         "#wendy/receipts",

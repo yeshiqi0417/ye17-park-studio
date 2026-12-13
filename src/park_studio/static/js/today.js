@@ -199,10 +199,77 @@
       ${button(disp(p.values[k] ?? '自动') + '　⌄', 'pref:' + k, 's')}</div>`).join('');
   }
 
+  function renderInlineMd(raw) {
+    return e(raw || '')
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1 ↗</a>')
+      .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<span class="ceo-md-ref" title="$2">$1</span>')
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/`([^`]+)`/g, '<code>$1</code>');
+  }
+
+  function renderMd(md) {
+    const lines = String(md || '').replace(/\r\n/g, '\n').split('\n');
+    const out = [];
+    let i = 0;
+    while (i < lines.length) {
+      const ln = lines[i];
+      const s = ln.trim();
+      if (!s) { i++; continue; }
+      if (/^---+$/.test(s)) { out.push('<hr>'); i++; continue; }
+      if (s.startsWith('### ')) { out.push(`<h3>${renderInlineMd(s.slice(4))}</h3>`); i++; continue; }
+      if (s.startsWith('## ')) { out.push(`<h2>${renderInlineMd(s.slice(3))}</h2>`); i++; continue; }
+      if (s.startsWith('# ')) { out.push(`<h1>${renderInlineMd(s.slice(2))}</h1>`); i++; continue; }
+      if (s.startsWith('> ')) {
+        const bq = [];
+        while (i < lines.length && lines[i].trim().startsWith('> ')) {
+          bq.push(renderInlineMd(lines[i].trim().slice(2)));
+          i++;
+        }
+        out.push(`<blockquote>${bq.join('<br>')}</blockquote>`);
+        continue;
+      }
+      // GFM pipe table
+      if (s.startsWith('|') && s.endsWith('|') && i + 1 < lines.length && /^\|[\s:|\-]+\|$/.test(lines[i + 1].trim())) {
+        const headers = s.slice(1, -1).split('|').map(c => `<th>${renderInlineMd(c.trim())}</th>`).join('');
+        i += 2;
+        const rows = [];
+        while (i < lines.length) {
+          const rln = lines[i].trim();
+          if (!(rln.startsWith('|') && rln.endsWith('|'))) break;
+          const cells = rln.slice(1, -1).split('|').map(c => `<td>${renderInlineMd(c.trim())}</td>`).join('');
+          rows.push(`<tr>${cells}</tr>`);
+          i++;
+        }
+        out.push(`<div class="ceo-md-table-wrap"><table><thead><tr>${headers}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`);
+        continue;
+      }
+      // Bullet list
+      if (s.startsWith('- ') || s.startsWith('* ')) {
+        const items = [];
+        while (i < lines.length && (lines[i].trim().startsWith('- ') || lines[i].trim().startsWith('* '))) {
+          items.push(`<li>${renderInlineMd(lines[i].trim().slice(2))}</li>`);
+          i++;
+        }
+        out.push(`<ul>${items.join('')}</ul>`);
+        continue;
+      }
+      // Normal paragraph
+      const para = [];
+      while (i < lines.length) {
+        const cl = lines[i].trim();
+        if (!cl || cl.startsWith('#') || cl.startsWith('> ') || cl.startsWith('- ') || cl.startsWith('* ') || /^---+$/.test(cl) || (cl.startsWith('|') && cl.endsWith('|'))) break;
+        para.push(renderInlineMd(cl));
+        i++;
+      }
+      if (para.length) out.push(`<p>${para.join('<br>')}</p>`);
+    }
+    return `<div class="ceo-md">${out.join('')}</div>`;
+  }
+
   function ceoView(d, ceo, sub) {
     const tabs = {
-      charter: '宪章与闭环',
-      resources: '三类资源调度',
+      charter: '正本与闭环',
+      resources: '外部资源试做',
       notes: '经营记录',
       receipts: '发布回执',
       jobs: '后台任务',
@@ -211,40 +278,33 @@
     if (!Object.hasOwn(tabs, sub)) sub = 'charter';
     const nav = Object.keys(tabs).map(k => `<a href="#ceo/${k}" class="${sub === k ? 'current' : ''}">${tabs[k]}</a>`).join('');
 
+    const wendyDoc = ceo?.wendyDoc || {};
+    const loopDoc = ceo?.loopDesignDoc || {};
+    const sources = ceo?.sources || {};
+    const cc = ceo?.coreConflict || {};
+
     let body = '';
     if (sub === 'charter') {
-      const pools = (ceo?.resourcePools || []).map(pool => `
-        <div class="ceo-pool-card">
-          <div class="ceo-pool-owner">${e(pool.owner)}</div>
-          <h4>${e(pool.title)}</h4>
-          <ul>${(pool.items || []).map(it => `<li>${e(it)}</li>`).join('')}</ul>
-        </div>`).join('');
-      const cadenceRows = (ceo?.cadence || []).map(c => `
-        <tr>
-          <td class="mono">${e(c.slot)}</td>
-          <td><b>${e(c.title)}</b></td>
-          <td><span class="pill" style="font-size:11px">${e(c.owner)}</span></td>
-          <td class="wd-small">${e(c.deliverable)}</td>
-        </tr>`).join('');
-      const miniMd = txt => e(txt || '')
-        .replace(/^### (.+)$/gm, '<div style="font-weight:700;font-size:13.5px;margin:12px 0 4px;color:var(--ink)">$1</div>')
-        .replace(/^## (.+)$/gm, '<div style="font-weight:800;font-size:14.5px;margin:14px 0 6px;color:var(--ink);border-bottom:1px solid var(--line-soft);padding-bottom:4px">$1</div>')
-        .replace(/^# (.+)$/gm, '<div style="font-weight:900;font-size:16px;margin:0 0 8px;color:var(--ink)">$1</div>')
-        .replace(/^&gt; (.+)$/gm, '<div style="padding:8px 12px;margin:6px 0;border-left:3px solid var(--accent);background:var(--accent-soft);border-radius:0 8px 8px 0;color:var(--ink-2)">$1</div>')
-        .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-        .replace(/`([^`]+)`/g, '<code style="font-family:var(--mono);font-size:11.5px;padding:1px 5px;border-radius:4px;background:rgba(128,128,128,.16)">$1</code>')
-        .replace(/^- /gm, '• ');
-      const cc = ceo?.coreConflict;
-      const conflictBox = cc ? `
-        <div class="eval-bottleneck" style="margin-bottom:18px;padding:14px 16px;border-width:1.5px">
+      const conflictBox = cc.title ? `
+        <div class="eval-bottleneck" style="margin-bottom:18px;padding:15px 17px;border-width:1.5px">
           <div style="flex:1">
-            <div style="font-size:11.5px;font-weight:700;letter-spacing:.04em;color:var(--accent);text-transform:uppercase;margin-bottom:4px">🔥 CEO 第一职责 · ${e(cc.rule)}</div>
-            <div style="font-size:15px;font-weight:800;color:var(--ink);margin-bottom:4px">当下唯一核心矛盾（${e(cc.currentStage)}）：${e(cc.title)}</div>
-            <div class="wd-small" style="margin-bottom:4px">${e(cc.detail)}</div>
-            <div class="wd-small" style="color:var(--warn)"><b>克制纪律：</b>${e(cc.doNotDo)}</div>
+            <div style="font-size:11.5px;font-weight:700;letter-spacing:.04em;color:var(--accent);text-transform:uppercase;margin-bottom:4px">🔥 Tackle One Core Conflict at a Time · 当下唯一核心矛盾</div>
+            ${cc.fromWendy ? `<div style="font-size:13.5px;font-weight:650;color:var(--ink);margin-bottom:6px">${e(cc.fromWendy)}</div>` : ''}
+            <div style="font-size:14px;font-weight:760;color:var(--warn);margin-bottom:3px">本机实测断点（${e(cc.currentStage)}）：${e(cc.title)}</div>
+            <div class="wd-small">${e(cc.detail)}</div>
           </div>
-          ${cc.currentStage === 'L3' ? '<a class="btn primary s" href="#ops">集中打穿此矛盾 →</a>' : ''}
+          ${cc.currentStage === 'L3' ? '<a class="btn primary s" href="#ops">去自动获客破冰 →</a>' : ''}
         </div>` : '';
+
+      const principles = loopDoc.principles || [];
+      const principlesHtml = principles.length
+        ? `<div class="ceo-principles-grid">${principles.map(p => `
+            <article class="ceo-principle-card">
+              <h4>${e(p.heading)}</h4>
+              ${renderMd(p.body)}
+            </article>`).join('')}</div>`
+        : `<div class="ceo-ssot-card">${renderMd(loopDoc.markdown || '')}</div>`;
+
       const logsHtml = (ceo?.logs || []).map(lg => `
         <div class="ceo-log-item">
           <div class="ceo-log-head">
@@ -254,43 +314,39 @@
             <span class="pill accent" style="font-size:10.5px;padding:1px 7px">${e(lg.version)}</span>
           </div>
           <div class="ceo-log-title">${e(lg.title)}</div>
-          ${lg.summary_md ? `<div class="ceo-log-body">${miniMd(lg.summary_md)}</div>` : ''}
+          ${lg.summary_md ? `<div class="ceo-log-body">${renderMd(lg.summary_md)}</div>` : ''}
         </div>`).join('') || '<p>暂无 CEO 产出沉淀记录。</p>';
 
       body = `
         ${conflictBox}
 
-        <div style="margin-bottom:18px">
-          <h3 style="margin:0 0 10px;font-size:15px">1. Chain of Evals（递进式评测链路与实时断点）</h3>
+        <div style="margin-bottom:20px">
+          <div class="wd-top" style="margin-bottom:8px">
+            <h3 style="margin:0;font-size:15px">1. 实时经营数据 · Chain of Evals（Park Studio SQLite）</h3>
+            <span class="wd-small">经营数据留在 Park Studio，不混入 Park OS</span>
+          </div>
           ${renderChainOfEvals(ceo, false)}
         </div>
 
-        <div style="margin-bottom:20px">
+        <div style="margin-bottom:22px">
           <div class="wd-top" style="margin-bottom:8px">
-            <h3 style="margin:0;font-size:15px">2. 三类资源调度（Clarity First · Bootstrap）</h3>
-            <a class="btn s" href="#ceo/resources">管理外部资源方案 ›</a>
+            <h3 style="margin:0;font-size:15px">2. Wendy 角色与职责正本（实时读取 Wendy.md）</h3>
+            <span class="wd-small mono">${e(wendyDoc.path || '未配置 parkOsDir')}${wendyDoc.updatedAt ? ` · 修改于 ${e(wendyDoc.updatedAt)}` : ''}</span>
           </div>
-          <div class="ceo-pools">${pools}</div>
+          <div class="ceo-ssot-card">${renderMd(wendyDoc.markdown || '')}</div>
         </div>
 
         <div style="margin-bottom:22px">
-          <h3 style="margin:0 0 8px;font-size:15px">3. Fixed Time, Fixed Action（固定主动节奏表 · Asia/Singapore）</h3>
-          <div style="overflow-x:auto">
-            <table class="ceo-cadence">
-              <thead><tr><th>固定时段</th><th>核心动作</th><th>负责</th><th>明确交付</th></tr></thead>
-              <tbody>${cadenceRows}</tbody>
-            </table>
+          <div class="wd-top" style="margin-bottom:8px">
+            <h3 style="margin:0;font-size:15px">3. 共享闭环原则正本（实时读取 Loop Design.md · ${principles.length} 条原则）</h3>
+            <span class="wd-small mono">${e(loopDoc.path || '未配置 parkOsDir')}${loopDoc.updatedAt ? ` · 修改于 ${e(loopDoc.updatedAt)}` : ''}</span>
           </div>
+          ${principlesHtml}
         </div>
-
-        <details open style="margin-bottom:22px">
-          <summary>📖 CEO（Loop Designer）Role Definition 完整原文（同步源：Park OS / Wendy.md）</summary>
-          <div style="margin-top:12px;padding:18px 20px;border-radius:12px;background:var(--sunk);border:1px solid var(--line-soft);line-height:1.75;font-size:13px;white-space:pre-line">${miniMd(ceo?.charterMarkdown || '')}</div>
-        </details>
 
         <div>
           <div class="wd-top" style="margin-bottom:8px">
-            <h3 style="margin:0;font-size:15px">4. 产出沉淀日志（Accumulated Outputs · 永久累加）</h3>
+            <h3 style="margin:0;font-size:15px">4. Park Studio 经营沉淀日志（Accumulated Outputs · 本机 SQLite）</h3>
             ${button('+ 记录 CEO 决策 / 复盘沉淀', 'ceo_log', 'primary s')}
           </div>
           ${logsHtml}
@@ -300,7 +356,7 @@
     if (sub === 'resources') {
       body = `
         <div class="wd-actions">${button('+ 添加外部资源方案', 'option', 'primary')}</div>
-        <p>Clarity First：先写清验收结果与预算，再比较 AI、Park（120 分钟）与外部资源（外包、信任中间人、算力）。这里只记方案与 ROI 试跑，绝不擅自付款或外发。</p>
+        <p>遵循 Loop Design · Resource Scheduling：先写清结果、验收标准、时间与预算，再比较 AI、Park（120 分钟）与外部资源。这里只记试做与 ROI，绝不擅自付款或外发。</p>
         ${d.resources.map((r, i) => `<article class="wd-resource"><div class="wd-line"><div class="wd-expand"><small class="wd-meta">${e(r.stage)}</small><h3>${e(r.need)}</h3></div>${button('编辑', 'option:' + i, 's')}</div><b>${e(r.provider)}</b><p>${e(r.outcome)}</p>
         <div class="wd-summary">${r.cost ? '每月估算 ¥' + r.cost.toLocaleString() : '成本待核'}　·　${r.hours ? '每月节省 ' + r.hours + ' 小时' : '节省时间待测'}${r.perHour && r.cost ? '　·　每节省一小时 ¥' + r.perHour : ''}</div>
         <p class="wd-small">${e(r.recommendation)}</p>
@@ -318,12 +374,27 @@
     if (sub === 'style') body = `<p>同一选项在两条不同原片上连续改成相同值，会成为下一条的默认值。手动设置优先，单次制作仍可覆盖。</p>${prefView(d.preferences)}<div class="wd-small">${e(d.preferences.voice || '选定 3 条不同作品的标题后，开始学习标题长度与语气。')}</div><br>${button('重置偏好', 'reset', 's ghost')}`;
 
     const obj = ceo?.objective || {};
+    const ssotOk = ceo?.sourceMode === 'live_ssot';
     return `
       <section class="ceo-hero">
-        <div class="ceo-kicker">● CEO · Loop Designer (${e(ceo?.version || 'v1.1')}) · 对公司盈利与护城河端到端负责</div>
-        <h2 style="margin:8px 0 6px;font-size:clamp(22px,2.5vw,30px);letter-spacing:-.025em">${e(obj.ultimate || d.plan.goal)}</h2>
-        <div class="wd-small">中间层递进链路：<b>${(obj.intermediate || []).map(e).join(' → ')}</b></div>
-        ${obj.mantra ? `<div class="ceo-mantra">${e(obj.mantra)}</div>` : ''}
+        <div class="wd-top" style="margin-bottom:6px">
+          <div class="ceo-kicker">● ${e(wendyDoc.title || 'Wendy · Park Studio CEO')} · ${ssotOk ? 'SINGLE SOURCE OF TRUTH' : '未配置正本'}</div>
+          <div class="wd-actions">
+            ${button('↻ 重读正本', 'reload', 's ghost')}
+            <a class="btn s ghost" href="#settings">正本路径设置</a>
+          </div>
+        </div>
+        <h2 style="margin:6px 0 6px;font-size:clamp(20px,2.2vw,26px);letter-spacing:-.02em;line-height:1.35">${e(obj.ultimate || d.plan.goal)}</h2>
+        ${obj.evalSummary ? `<div class="wd-small">${e(obj.evalSummary)}</div>` : ''}
+        ${obj.mantra ? `<div class="ceo-mantra">Loop Design：${e(obj.mantra)}</div>` : ''}
+        <div class="ceo-ssot-strip">
+          <span class="ceo-ssot-chip ${sources.wendy?.exists ? 'live' : ''}">Wendy 正本 <code>${e(sources.wendy?.exists ? 'Wendy.md' : '未找到')}</code></span>
+          <span class="ceo-ssot-chip ${sources.loopDesign?.exists ? 'live' : ''}">经营原则 <code>${e(sources.loopDesign?.exists ? 'Loop Design.md' : '未找到')}</code></span>
+          <span class="ceo-ssot-chip ${sources.parkOs?.exists ? 'live' : ''}">Park OS <code>${e(sources.parkOs?.exists ? 'Park OS.md' : '未找到')}</code></span>
+          <span class="ceo-ssot-chip ${sources.originalOutput?.exists ? 'live' : ''}">Original Output</span>
+          <span class="ceo-ssot-chip ${sources.transcript?.exists ? 'live' : ''}">Transcript</span>
+          <span style="margin-left:auto">修改 <code>Wendy.md</code> 或 <code>Loop Design.md</code> 后刷新即生效</span>
+        </div>
       </section>
       <nav class="wd-tabs">${nav}</nav>
       <div class="wd-body">${body}</div>`;
