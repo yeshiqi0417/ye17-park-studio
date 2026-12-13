@@ -227,9 +227,24 @@
           <td class="wd-small">${e(c.deliverable)}</td>
         </tr>`).join('');
       const miniMd = txt => e(txt || '')
+        .replace(/^### (.+)$/gm, '<div style="font-weight:700;font-size:13.5px;margin:12px 0 4px;color:var(--ink)">$1</div>')
+        .replace(/^## (.+)$/gm, '<div style="font-weight:800;font-size:14.5px;margin:14px 0 6px;color:var(--ink);border-bottom:1px solid var(--line-soft);padding-bottom:4px">$1</div>')
+        .replace(/^# (.+)$/gm, '<div style="font-weight:900;font-size:16px;margin:0 0 8px;color:var(--ink)">$1</div>')
+        .replace(/^&gt; (.+)$/gm, '<div style="padding:8px 12px;margin:6px 0;border-left:3px solid var(--accent);background:var(--accent-soft);border-radius:0 8px 8px 0;color:var(--ink-2)">$1</div>')
         .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
         .replace(/`([^`]+)`/g, '<code style="font-family:var(--mono);font-size:11.5px;padding:1px 5px;border-radius:4px;background:rgba(128,128,128,.16)">$1</code>')
         .replace(/^- /gm, '• ');
+      const cc = ceo?.coreConflict;
+      const conflictBox = cc ? `
+        <div class="eval-bottleneck" style="margin-bottom:18px;padding:14px 16px;border-width:1.5px">
+          <div style="flex:1">
+            <div style="font-size:11.5px;font-weight:700;letter-spacing:.04em;color:var(--accent);text-transform:uppercase;margin-bottom:4px">🔥 CEO 第一职责 · ${e(cc.rule)}</div>
+            <div style="font-size:15px;font-weight:800;color:var(--ink);margin-bottom:4px">当下唯一核心矛盾（${e(cc.currentStage)}）：${e(cc.title)}</div>
+            <div class="wd-small" style="margin-bottom:4px">${e(cc.detail)}</div>
+            <div class="wd-small" style="color:var(--warn)"><b>克制纪律：</b>${e(cc.doNotDo)}</div>
+          </div>
+          ${cc.currentStage === 'L3' ? '<a class="btn primary s" href="#ops">集中打穿此矛盾 →</a>' : ''}
+        </div>` : '';
       const logsHtml = (ceo?.logs || []).map(lg => `
         <div class="ceo-log-item">
           <div class="ceo-log-head">
@@ -243,6 +258,8 @@
         </div>`).join('') || '<p>暂无 CEO 产出沉淀记录。</p>';
 
       body = `
+        ${conflictBox}
+
         <div style="margin-bottom:18px">
           <h3 style="margin:0 0 10px;font-size:15px">1. Chain of Evals（递进式评测链路与实时断点）</h3>
           ${renderChainOfEvals(ceo, false)}
@@ -266,9 +283,9 @@
           </div>
         </div>
 
-        <details style="margin-bottom:22px">
-          <summary>📖 展开阅读完整《CEO（Loop Designer）运营宪章原文》（已同步至 Park OS）</summary>
-          <div class="wd-copy" style="margin-top:12px;padding:16px;border-radius:12px;background:var(--sunk);border:1px solid var(--line-soft);max-height:52vh">${e(ceo?.charterMarkdown || '')}</div>
+        <details open style="margin-bottom:22px">
+          <summary>📖 CEO（Loop Designer）Role Definition 完整原文（同步源：Park OS / Wendy.md）</summary>
+          <div style="margin-top:12px;padding:18px 20px;border-radius:12px;background:var(--sunk);border:1px solid var(--line-soft);line-height:1.75;font-size:13px;white-space:pre-line">${miniMd(ceo?.charterMarkdown || '')}</div>
         </details>
 
         <div>

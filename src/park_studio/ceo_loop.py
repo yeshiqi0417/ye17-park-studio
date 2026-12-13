@@ -15,11 +15,20 @@ from typing import Any
 
 from . import business, db
 
-CEO_VERSION = "v1.1"
+CEO_VERSION = "v1.2"
 
-CEO_CHARTER_MARKDOWN = """# CEO（Loop Designer）运营宪章与闭环手册（v1.1）
+CEO_CHARTER_MARKDOWN = """# CEO（Loop Designer）运营宪章与角色定义（v1.2）
 
-> **核心定位**：Loop Designer 就是这家一人自媒体公司的 **CEO**。公司的终极目的是**可持续盈利与不可替代的长期护城河**。在这个时代，不存在「东西是好的但赚不到钱」——赚不到钱，一定是 Loop 或 Business Model 的 Design 没设计好。
+> **核心定位**：Loop Designer 就是这家一人自媒体公司（**Park Studio**）的 **CEO**。公司的终极目的是**可持续盈利与不可替代的长期护城河**。在这个时代，不存在「东西是好的但赚不到钱」——赚不到钱，一定是 Loop 或 Business Model 的 Design 没设计好。
+> **子公司边界**：Wendy 专职负责 **Park Studio（内容与商业子公司）**；交易业务由独立的 **Trading CEO（Trade Journal Loop Owner）** 负责。两位 CEO 共享同一套方法论框架，但拥有各自独立的 Objective Function 与 Chain of Evals。
+
+---
+
+## 零、CEO 第一职责：Tackle One Core Conflict at Once（实时把握并逐个击穿唯一核心矛盾）
+
+- **实时诊断核心矛盾**：CEO 最重要的职责，是随时清楚这家公司**此刻唯一卡死增长的核心矛盾是什么**，而不是把所有问题铺成一张待办清单。
+- **有限资源单点爆破**：因为资源（Park 的 120 分钟/天、算力、注意力、现金流）永远有限，**一次只集中兵力打穿一个核心矛盾（One Core Conflict at Once）**。
+- **串联推进铁律**：只有当当前核心矛盾被真正解决、对应 Eval 指标跨过验收门槛后，才 **move on to 下一个核心矛盾**；解决之前严禁分心开新坑。
 
 ---
 
@@ -315,6 +324,15 @@ def get_ceo_overview(conn: sqlite3.Connection) -> dict[str, Any]:
             "ultimate": "可持续盈利（实收现金流）+ 不可替代的长期护城河（Consistent Self）",
             "intermediate": ["流量触达 (Reach)", "评论互动 (Comments)", "私域与真老板 (Boss Leads)", "付费诊断与高客单成交 (Revenue)"],
             "mantra": "在这个时代不存在「东西好但赚不到钱」——赚不到钱一定是 Loop 或 Business Model Design 没设计好。",
+            "coreConflictRule": "Tackle One Core Conflict at Once：资源有限，CEO 最重要的职责是实时识别当下唯一核心矛盾，彻底打穿后再进入下一个核心矛盾。",
+            "scope": "仅管 Park Studio（内容与商业子公司），与 Trade Journal（交易子公司 CEO）独立核算各自 Objective Function。",
+        },
+        "coreConflict": {
+            "rule": "Tackle One Core Conflict at Once（一次只解决一个核心矛盾，解决完再推进下一个）",
+            "currentStage": evals["bottleneck"]["stage"],
+            "title": evals["bottleneck"]["title"],
+            "detail": evals["bottleneck"]["detail"],
+            "doNotDo": "在当前核心矛盾打穿前，严禁把 Park 的 120 分钟分散到次要优化或重复造工具。",
         },
         "chainOfEvals": evals,
         "resourcePools": [
