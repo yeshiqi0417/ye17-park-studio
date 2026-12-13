@@ -757,11 +757,27 @@ def build_ops_overview(conn: sqlite3.Connection, cfg: dict[str, Any] | None = No
             bw["converted"] += 1
 
         comp = check_reply_compliance(str(r["draft_reply"] or ""))
+        r_keys = r.keys() if hasattr(r, "keys") else ()
+        author_bio = str(r["author_bio"] or "") if "author_bio" in r_keys else ""
+        ip_label = str(r["ip_label"] or "") if "ip_label" in r_keys else ""
+        stored_tier = str(r["lead_tier"] or "") if "lead_tier" in r_keys else ""
+        tier_info = classify_boss_tier(
+            str(r["author_name"] or ""),
+            author_bio,
+            str(r["text"] or ""),
+            digg_count=int(r["digg_count"] or 0),
+        )
+        lead_tier = stored_tier or tier_info["tier"]
         leads_out.append({
             "workId": wid,
             "commentId": str(r["comment_id"]),
             "workTitle": str(r["work_title"] or bw["title"]),
             "authorName": str(r["author_name"] or "抖音用户"),
+            "authorBio": author_bio,
+            "ipLabel": ip_label,
+            "leadTier": lead_tier,
+            "tierReason": tier_info["reason"],
+            "bossScore": tier_info["bossScore"],
             "text": str(r["text"]),
             "diggCount": int(r["digg_count"] or 0),
             "replyCount": int(r["reply_count"] or 0),
@@ -844,15 +860,309 @@ def build_ops_overview(conn: sqlite3.Connection, cfg: dict[str, Any] | None = No
     }
 
     ad = platform_cli.get_adapter("douyin")
+    boss_s = sum(1 for x in leads_out if x["leadTier"] == "S")
+    boss_a = sum(1 for x in leads_out if x["leadTier"] == "A")
+    boss_b = sum(1 for x in leads_out if x["leadTier"] == "B")
     return {
         "funnel": funnel,
+        "bossSummary": {"sCount": boss_s, "aCount": boss_a, "bCount": boss_b, "totalBosses": boss_s + boss_a},
         "intelligence": build_comment_intelligence(leads_rows),
         "workEfficiency": work_efficiency[:15],
         "templateStats": template_stats,
-        "leads": leads_out[:160],
+        "leads": leads_out[:240],
         "templates": list(REPLY_TEMPLATES.values()),
         "recommendedAvatarPersonaV2": RECOMMENDED_AVATAR_PERSONA_V2,
         "commentApiAvailable": bool(ad and ad.supports("comments")),
         "creatorCommentUrl": DOUYIN_CREATOR_COMMENT_URL,
         "lastSyncAt": last_sync,
+    }
+
+
+_BOSS_S_PAT = re.compile(
+    r"(创始人|CEO|总裁|董事长|工厂|展厅|外贸|门店|连锁|律所|事务部主任|品牌方|实体店|投资人|百人团队|营收\s*\d|项目总|矩阵操盘|老板|企业AI转型|企业落地|源头厂)",
+    re.I,
+)
+_BOSS_A_PAT = re.compile(
+    r"(律师|独立.*教师|咨询|顾问|操盘手|工作室|摄影师|诊所|财税|策划|培训师|主理人|全案|繁育犬舍|托管|B端|代理|招商|买手|设计师)",
+    re.I,
+)
+_PARTNER_B_PAT = re.compile(
+    r"(FDE|算力|运营商|Vibe\s*Coding|超级个体|AI\s*落地|AI教程|AI自媒体|MCN|商务合作|大模型|Agent)",
+    re.I,
+)
+_CONTACT_PAT = re.compile(r"(vx|微信|绿泡泡|地球号|1[3-9]\d{9}|合作[:：])", re.I)
+_DEEP_SIGNAL_PAT = re.compile(r"(麦田|多少钱|报价|定制|咨询|落地|怎么合作|团队|公司|上门|陪跑)", re.I)
+
+
+def classify_boss_tier(
+    author_name: str,
+    author_bio: str,
+    text: str,
+    *,
+    digg_count: int = 0,
+) -> dict[str, Any]:
+    """Dual-dimension lead tiering: Who (profile bio 70%) x Signal (comment intent 30%)."""
+    who_txt = f"{author_name} {author_bio}".strip()
+    reasons: list[str] = []
+    who_score = 0
+    tier = "C"
+
+    m_s = _BOSS_S_PAT.search(who_txt)
+    m_a = _BOSS_A_PAT.search(who_txt)
+    m_b = _PARTNER_B_PAT.search(who_txt)
+    if m_s:
+        tier = "S"
+        who_score = 65
+        reasons.append(f"真老板/决策者（{m_s.group(1)}）")
+    elif m_a:
+        tier = "A"
+        who_score = 45
+        reasons.append(f"高客单个体/专业IP（{m_a.group(1)}）")
+    elif m_b:
+        tier = "B"
+        who_score = 30
+        reasons.append(f"潜在中间人/AI同行（{m_b.group(1)}）")
+
+    if _CONTACT_PAT.search(author_bio or ""):
+        who_score += 10
+        reasons.append("简介留商务方式")
+
+    sig_score = 0
+    m_deep = _DEEP_SIGNAL_PAT.search(text or "")
+    if m_deep:
+        sig_score += 25
+        reasons.append(f"强信号（{m_deep.group(1)}）")
+        if tier == "C":
+            tier = "A"
+    elif digg_count >= 3:
+        sig_score += 12
+        reasons.append(f"高赞评论({digg_count}赞)")
+    elif len((text or "").strip()) >= 15:
+        sig_score += 8
+
+    return {
+        "tier": tier,
+        "bossScore": min(100, who_score + sig_score),
+        "reason": " · ".join(reasons) if reasons else "普通口令/互动",
+    }
+
+
+async def scan_douyin_comments_cdp(
+    conn: sqlite3.Connection,
+    cfg: dict[str, Any] | None = None,
+    *,
+    work_id: str = "",
+    max_scrolls: int = 38,
+) -> dict[str, Any]:
+    """Scan Douyin Creator Center comments + commenter bios via dedicated Chrome CDP (:9333).
+
+    Strictly read-only (never auto-replies or bypasses CAPTCHA).
+    """
+    import asyncio
+    import urllib.request
+    import websockets
+    from . import cdp
+
+    cfg = cfg or config.load_config()
+    st = cdp.chrome_status(cfg)
+    if not st.get("online"):
+        st = cdp.ensure_chrome(cfg, foreground=False)
+    port = int(st.get("port") or 9333)
+
+    # Resolve target work info from DB if provided, else pick latest Douyin work
+    row_w = None
+    if work_id:
+        row_w = conn.execute(
+            "SELECT work_id, title FROM platform_works WHERE platform='douyin' AND work_id=?",
+            (work_id,),
+        ).fetchone()
+    if not row_w:
+        row_w = conn.execute(
+            "SELECT work_id, title FROM platform_works WHERE platform='douyin' ORDER BY published_at DESC, views DESC LIMIT 1"
+        ).fetchone()
+    target_wid = str(row_w["work_id"]) if row_w else (work_id or "")
+    target_title = str(row_w["title"]) if row_w else ""
+
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/json/new?about:blank", method="PUT")
+    tab = json.loads(urllib.request.urlopen(req, timeout=5).read().decode())
+    tid = tab["id"]
+    ws_url = tab["webSocketDebuggerUrl"]
+    comments_by_id: dict[str, dict[str, Any]] = {}
+    pending_bodies: dict[str, str] = {}
+    blocked_captcha = False
+    msg_id = 0
+    futures: dict[int, asyncio.Future] = {}
+
+    try:
+        async with websockets.connect(ws_url, max_size=32 * 1024 * 1024) as ws:
+            async def send(method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+                nonlocal msg_id
+                msg_id += 1
+                mid = msg_id
+                fut = asyncio.get_running_loop().create_future()
+                futures[mid] = fut
+                await ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+                return await asyncio.wait_for(fut, timeout=20.0)
+
+            async def fetch_body(rid: str) -> None:
+                try:
+                    res = await send("Network.getResponseBody", {"requestId": rid})
+                    body = res.get("body", "")
+                    if not body or not body.strip().startswith("{"):
+                        return
+                    data = json.loads(body)
+                    found = []
+                    for k in ("comment_info_list", "comments", "comment_list"):
+                        if isinstance(data.get(k), list):
+                            found.extend(data[k])
+                    if isinstance(data.get("data"), dict):
+                        for k in ("comment_info_list", "comments", "comment_list"):
+                            if isinstance(data["data"].get(k), list):
+                                found.extend(data["data"][k])
+                    for c in found:
+                        if isinstance(c, dict):
+                            cid = str(c.get("cid") or c.get("comment_id") or c.get("id") or "")
+                            if cid:
+                                comments_by_id[cid] = c
+                except Exception:
+                    pass
+
+            async def reader() -> None:
+                async for raw in ws:
+                    msg = json.loads(raw)
+                    if "id" in msg:
+                        fut = futures.pop(msg["id"], None)
+                        if fut and not fut.done():
+                            if "error" in msg:
+                                fut.set_exception(RuntimeError(str(msg["error"])))
+                            else:
+                                fut.set_result(msg.get("result", {}))
+                    else:
+                        m = msg.get("method", "")
+                        p = msg.get("params", {})
+                        if m == "Network.responseReceived":
+                            u = str((p.get("response") or {}).get("url") or "")
+                            if "comment/list" in u.lower():
+                                pending_bodies[p["requestId"]] = u
+                        elif m == "Network.loadingFinished":
+                            rid = p.get("requestId")
+                            if rid in pending_bodies:
+                                pending_bodies.pop(rid, None)
+                                asyncio.create_task(fetch_body(rid))
+
+            read_task = asyncio.create_task(reader())
+            await send("Page.enable")
+            await send("Network.enable")
+            await send("Runtime.enable")
+
+            async def eval_js(expr: str) -> Any:
+                res = await send("Runtime.evaluate", {"expression": expr, "returnByValue": True, "awaitPromise": True})
+                return (res.get("result") or {}).get("value")
+
+            await send("Page.navigate", {"url": DOUYIN_CREATOR_COMMENT_URL})
+            for _ in range(15):
+                await asyncio.sleep(1.0)
+                txt = await eval_js("document.body ? document.body.innerText.slice(0, 600) : ''")
+                if txt and ("选择作品" in txt or "评论管理" in txt) and "加载中" not in txt:
+                    break
+
+            await asyncio.sleep(2.0)
+            # Pick target work (or first/latest work)
+            hint_js = json.dumps((target_title or "")[:16], ensure_ascii=False)
+            await eval_js("""(() => {
+              const el = [...document.querySelectorAll('button, span, div')].find(e => (e.innerText||'').trim() === '选择作品');
+              if (el) el.click();
+            })()""")
+            await asyncio.sleep(2.5)
+            await eval_js(f"""(() => {{
+              const hint = {hint_js};
+              const all = [...document.querySelectorAll('div, li, p, span')];
+              let target = hint ? all.find(e => (e.innerText||'').includes(hint) && e.innerText.length < 240) : null;
+              if (!target) target = document.querySelector('.creator-unified-work, [class*="work-item"]');
+              if (target) target.click();
+            }})()""")
+            await asyncio.sleep(3.0)
+
+            stale = 0
+            last_cnt = len(comments_by_id)
+            for _ in range(max(1, min(max_scrolls, 50))):
+                if await eval_js("Boolean(document.querySelector('#captcha_container, .captcha_verify_container') || /请完成下列验证|安全验证/.test(document.body.innerText || ''))"):
+                    blocked_captcha = True
+                    break
+                await eval_js("""(() => {
+                  window.scrollTo(0, document.body.scrollHeight);
+                  for (const el of document.querySelectorAll('div, main, section')) {
+                    if (el.scrollHeight > el.clientHeight + 100 && el.clientHeight > 200) el.scrollTop = el.scrollHeight;
+                  }
+                })()""")
+                await asyncio.sleep(1.2)
+                cur = len(comments_by_id)
+                if cur > last_cnt:
+                    last_cnt = cur
+                    stale = 0
+                else:
+                    stale += 1
+                    if stale >= 4:
+                        break
+            read_task.cancel()
+    finally:
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/json/close/{tid}", timeout=3)
+        except Exception:
+            pass
+
+    now_iso = db.now_iso()
+    saved = 0
+    boss_sa = 0
+    for c in comments_by_id.values():
+        cid = str(c.get("cid") or c.get("comment_id") or "")
+        if not cid:
+            continue
+        wid = str(c.get("aweme_id") or target_wid or "")
+        text = str(c.get("text") or "").strip()
+        user = c.get("user") or {}
+        author = str(user.get("nickname") or "抖音用户").strip()
+        bio = str(user.get("signature") or "").replace("\n", " ").strip()
+        ip_lbl = str(c.get("ip_label") or "").strip()
+        digg = int(c.get("digg_count") or 0)
+        rcnt = int(c.get("reply_comment_total") or c.get("reply_count") or 0)
+        ts = int(c.get("create_time") or 0)
+        cls = classify_comment(text)
+        tinfo = classify_boss_tier(author, bio, text, digg_count=digg)
+        if tinfo["tier"] in ("S", "A"):
+            boss_sa += 1
+        tkey = str(cls.get("templateKey") or "dm_guide")
+        draft = build_compliant_draft(str(cls.get("tag") or ""), tkey)
+        ex = conn.execute(
+            "SELECT status FROM comment_leads WHERE platform='douyin' AND work_id=? AND comment_id=?",
+            (wid, cid),
+        ).fetchone()
+        if ex:
+            conn.execute(
+                """UPDATE comment_leads
+                   SET author_name=?, author_bio=?, ip_label=?, lead_tier=?, text=?, digg_count=?, reply_count=?, comment_ts=?,
+                       intent=?, intent_tag=?, intent_score=?, updated_at=?
+                   WHERE platform='douyin' AND work_id=? AND comment_id=?""",
+                (author, bio, ip_lbl, tinfo["tier"], text, digg, rcnt, ts, cls["intent"], cls["tag"], cls["score"], now_iso, wid, cid),
+            )
+        else:
+            conn.execute(
+                """INSERT INTO comment_leads(
+                     platform, work_id, comment_id, work_title, author_name, author_bio, ip_label, lead_tier,
+                     text, digg_count, reply_count, comment_ts, intent, intent_tag, intent_score,
+                     status, draft_reply, template_key, replied_text, replied_at, client_id, topic_id, collected_at, updated_at
+                   ) VALUES ('douyin',?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending', ?, ?, '', NULL, NULL, NULL, ?, ?)""",
+                (wid, cid, target_title, author, bio, ip_lbl, tinfo["tier"], text, digg, rcnt, ts, cls["intent"], cls["tag"], cls["score"], draft, tkey, now_iso, now_iso),
+            )
+        saved += 1
+    conn.commit()
+    db.log_event(conn, "自动获客", "抖音", "CDP 扫描评论与主页简介", f"入库 {saved} 条 · 识别 S/A 真老板 {boss_sa} 位")
+    return {
+        "ok": True,
+        "scanned": saved,
+        "bossSA": boss_sa,
+        "workId": target_wid,
+        "workTitle": target_title,
+        "blockedCaptcha": blocked_captcha,
+        "overview": build_ops_overview(conn, cfg),
     }

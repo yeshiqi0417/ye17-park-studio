@@ -1371,8 +1371,9 @@
   }
 
   PS.pages.ops = function () {
-    const ov = PS.S.opsOverview || { funnel: {}, intelligence: {}, workEfficiency: [], templateStats: [], leads: [], templates: [], lastSyncAt: '' };
+    const ov = PS.S.opsOverview || { funnel: {}, bossSummary: {}, intelligence: {}, workEfficiency: [], templateStats: [], leads: [], templates: [], lastSyncAt: '' };
     const f = ov.funnel || {};
+    const bossSum = ov.bossSummary || { sCount: 0, aCount: 0, bCount: 0, totalBosses: 0 };
     const intel = ov.intelligence || { total: 0, clusters: [], categoryBreakdown: [], insights: [] };
     const works = ov.workEfficiency || [];
     const leads = ov.leads || [];
@@ -1382,18 +1383,30 @@
     const commentApiOk = !!ov.commentApiAvailable;
     const creatorCommentUrl = ov.creatorCommentUrl || 'https://creator.douyin.com/creator-micro/interactive/comment';
 
+    if (opsFilter === 'high_intent' && !opsCluster && bossSum.totalBosses > 0 && !PS._opsFilterUserPicked) {
+      opsFilter = 'boss_sa';
+    }
+
     const filteredLeads = leads.filter(l => {
       if (opsCluster) {
         if (!Array.isArray(l.clusterIds) || !l.clusterIds.includes(opsCluster)) return false;
       }
+      if (opsFilter === 'boss_sa') return ['S', 'A'].includes(l.leadTier) && l.status !== 'ignored';
+      if (opsFilter === 'partner_b') return l.leadTier === 'B' && l.status !== 'ignored';
       if (opsFilter === 'high_intent') return l.intent === 'high_intent' && l.status !== 'ignored';
       if (opsFilter === 'question') return l.intent === 'question' && l.status !== 'ignored';
       if (opsFilter === 'pending') return l.status === 'pending';
       if (opsFilter === 'done') return l.status === 'replied' || l.repliedAt || !!l.repliedText;
       return true;
-    });
+    }).sort((a, b) => (b.bossScore || 0) - (a.bossScore || 0) || (b.diggCount || 0) - (a.diggCount || 0));
     const pendingInView = filteredLeads.filter(l => !l.repliedText && l.status === 'pending');
 
+    const tierBadge = l => {
+      if (l.leadTier === 'S') return `<span class="pill tier-s" title="${PS.esc(l.tierReason || '')}">S 真老板</span>`;
+      if (l.leadTier === 'A') return `<span class="pill tier-a" title="${PS.esc(l.tierReason || '')}">A 专业IP</span>`;
+      if (l.leadTier === 'B') return `<span class="pill tier-b" title="${PS.esc(l.tierReason || '')}">B 中间人/同行</span>`;
+      return '';
+    };
     const intentBadge = l => {
       if (l.intent === 'high_intent') return `<span class="pill hot">${PS.esc(l.intentTag || '高意向')}</span>`;
       if (l.intent === 'question') return `<span class="pill accent">${PS.esc(l.intentTag || '痛点提问')}</span>`;
@@ -1406,33 +1419,25 @@
       return '<span class="pill wait">待承接</span>';
     };
 
-    const main = PS.shell('ops', [['运营', '#ops'], ['评论雷达 · 转化漏斗', '#ops']], `
+    const main = PS.shell('ops', [['自动获客', '#ops'], ['真老板雷达 · 转化漏斗', '#ops']], `
       <div class="ph">
         <div>
-          <h1>运营 · 流量到转化闭环</h1>
-          <p>用真实转化率而非纯播放量评估作品：抓取抖音评论高意向潜客 → 合规引导站内私信（由 AI 分身承接）→ 一键入客户并反向复盘作品与话术。</p>
+          <h1>自动获客 · 评论区真老板雷达</h1>
+          <p>按「主页简介身份（70%）× 评论信号（30%）」自动从海量口令里挖出 S/A 级真老板与 B 级渠道中间人；普通口令交由置顶评论与官方托管 AI 分身，把你每天 25 分钟集中在最高客单客户。</p>
         </div>
         <div class="acts">
           <a class="btn" href="#ops-avatar">${PS.icon('spark', 'sm')}AI 分身控制台</a>
-          ${commentApiOk
-            ? `<button class="btn primary" id="btnSyncComments">${PS.icon('check', 'sm')}扫描抖音评论</button>`
-            : `<button class="btn primary" id="btnOpenCreatorComment">${PS.icon('check', 'sm')}打开抖音评论管理 ↗</button>`}
+          <button class="btn" id="btnOpenCreatorComment">打开抖音评论管理 ↗</button>
+          <button class="btn primary" id="btnScanCdpComments">${PS.icon('search', 'sm')}扫抖音评论 + 挖真老板</button>
         </div>
       </div>
 
-      ${!commentApiOk ? `<div class="card" style="padding:10px 14px;border-left:3px solid var(--accent)">
+      <div class="card" style="padding:10px 14px;border-left:3px solid var(--accent)">
         <div class="row" style="gap:8px;flex-wrap:wrap">
-          <b style="font-size:13px">抖音官方 CLI（v1.0.11）已下线评论读写接口</b>
-          <span class="sub">现有 ${f.scannedComments || 0} 条评论情报与话术库完整保留 · 点击每条右侧「复制回复」后在专用 Chrome 的抖音评论管理页粘贴，再点「已回」即可继续闭环复盘。</span>
+          <b style="font-size:13px">创作者中心 CDP 评论与简介双维扫描已就绪</b>
+          <span class="sub">已扫 ${f.scannedComments || 0} 条评论 · 识别 <b>S 级真老板 ${bossSum.sCount || 0}</b> · <b>A 级专业 IP ${bossSum.aCount || 0}</b> · <b>B 级中间人 ${bossSum.bCount || 0}</b>（绝不自动群回，人工确认回复最安全）。</span>
         </div>
-      </div>` : (!dyReady ? `<div class="ps-err-banner warn" style="padding:10px 14px">
-        <div class="row" style="gap:8px;flex-wrap:wrap">
-          <b style="font-size:13px">抖音官方 CLI 尚未授权</b>
-          <span class="sub">连接后即可 1 秒扫描作品评论、筛选高意向潜客并在确认后合规回评。</span>
-          <span class="grow"></span>
-          <a class="btn primary s" href="#settings">去系统页扫码连接 ›</a>
-        </div>
-      </div>` : '')}
+      </div>
 
       <section class="kpi-row" style="grid-template-columns:repeat(4,minmax(0,1fr))">
         <div class="kpi-card">
@@ -1559,9 +1564,10 @@
           </div>
           <div class="row" style="gap:8px;flex-wrap:wrap">
             <div class="seg">
+              <button class="${opsFilter === 'boss_sa' ? 'on' : ''}" data-of="boss_sa">S/A 真老板 (${bossSum.totalBosses || 0})</button>
+              <button class="${opsFilter === 'partner_b' ? 'on' : ''}" data-of="partner_b">B 中间人 (${bossSum.bCount || 0})</button>
               <button class="${opsFilter === 'high_intent' ? 'on' : ''}" data-of="high_intent">高意向 (${f.highIntent || 0})</button>
               <button class="${opsFilter === 'question' ? 'on' : ''}" data-of="question">痛点 (${f.questions || 0})</button>
-              <button class="${opsFilter === 'pending' ? 'on' : ''}" data-of="pending">待承接 (${f.highIntentPending || 0})</button>
               <button class="${opsFilter === 'done' ? 'on' : ''}" data-of="done">已回复</button>
               <button class="${opsFilter === 'all' ? 'on' : ''}" data-of="all">全部 (${leads.length})</button>
             </div>
@@ -1577,13 +1583,16 @@
               const curKey = l.templateKey || 'dm_guide';
               return `<div style="padding:12px 0;border-bottom:1px solid var(--line-soft);display:flex;flex-direction:column;gap:8px" data-lead-card="${PS.esc(cidKey)}">
                 <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
-                  <b style="font-size:13px">@${PS.esc(l.authorName)}</b>
+                  <b style="font-size:13.5px">@${PS.esc(l.authorName)}</b>
+                  ${tierBadge(l)}
                   ${intentBadge(l)}
+                  ${l.ipLabel ? `<span class="sub" style="font-size:11px">${PS.esc(l.ipLabel)}</span>` : ''}
                   <span class="sub" style="font-size:11.5px">《${PS.esc((l.workTitle || '').slice(0, 22))}》${l.diggCount ? ` · ${l.diggCount}赞` : ''}</span>
                   <span class="grow"></span>
                   ${l.clientId ? `<a href="#business/${Number(l.clientId)}" class="btn s">客户记录</a>` : `<button type="button" class="btn s" data-client-lead="${idx}">记为线索</button>`}
                   ${l.repliedText ? '<span class="pill good" style="font-size:11px">✓ 已回复</span>' : (l.status === 'pending' ? `<button class="btn ghost s" data-ignore-lead="${idx}" style="height:24px;padding:0 8px;font-size:11.5px;opacity:.7">忽略</button>` : statusBadge(l))}
                 </div>
+                ${l.authorBio ? `<div style="font-size:12px;color:var(--accent);background:color-mix(in srgb,var(--accent-soft) 45%,var(--sunk));padding:5px 10px;border-radius:8px;line-height:1.45"><b>主页简介：</b>${PS.esc(l.authorBio)}</div>` : ''}
                 <div style="font-size:14px;line-height:1.55;color:var(--ink)">${PS.esc(l.text)}</div>
                 ${l.repliedText ? `<div class="sub" style="font-size:12.5px;color:var(--good)">↳ 我的回复：${PS.esc(l.repliedText)}</div>` : `
                   <div class="row" style="gap:8px;align-items:stretch">
@@ -1638,7 +1647,7 @@
       </section>
     `, 'wide');
 
-    main.querySelectorAll('[data-of]').forEach(b => b.onclick = () => { opsFilter = b.dataset.of; PS.pages.ops(); });
+    main.querySelectorAll('[data-of]').forEach(b => b.onclick = () => { PS._opsFilterUserPicked = true; opsFilter = b.dataset.of; PS.pages.ops(); });
     main.querySelectorAll('[data-cluster]').forEach(b => b.onclick = () => {
       const cid = b.dataset.cluster;
       opsCluster = (opsCluster === cid) ? '' : cid;
@@ -1658,6 +1667,22 @@
       } catch (err) {
         btn.disabled = false; btn.textContent = '重跑分类';
         PS.toast(err.message || '重新归类失败', 'warn');
+      }
+    });
+
+    main.querySelector('#btnScanCdpComments')?.addEventListener('click', async e => {
+      const btn = e.currentTarget;
+      btn.disabled = true; btn.textContent = '扫描评论与主页简介中…';
+      try {
+        const res = await PS.api('POST', '/api/ops/comments/scan-cdp', {});
+        if (res.overview) PS.S.opsOverview = res.overview;
+        PS.save();
+        PS.toast(`已扫描 ${res.scanned || 0} 条评论 · 识别 S/A 级真老板 ${res.bossSA || 0} 位 ✓`, 'good');
+        opsFilter = 'boss_sa';
+        PS.pages.ops();
+      } catch (err) {
+        btn.disabled = false; btn.textContent = '扫抖音评论 + 挖真老板';
+        PS.toast(err.message || 'CDP 扫描失败，请确认专用 Chrome 已登录抖音创作者中心', 'warn');
       }
     });
 

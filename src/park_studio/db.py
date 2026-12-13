@@ -363,6 +363,14 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
             conn.execute("ALTER TABLE benchmark_accounts ADD COLUMN followers INTEGER NOT NULL DEFAULT 0")
         if "last_synced_iso" not in cols:
             conn.execute("ALTER TABLE benchmark_accounts ADD COLUMN last_synced_iso TEXT NOT NULL DEFAULT ''")
+    cl_cols = {r[1] for r in conn.execute("PRAGMA table_info(comment_leads)").fetchall()}
+    if cl_cols:
+        if "author_bio" not in cl_cols:
+            conn.execute("ALTER TABLE comment_leads ADD COLUMN author_bio TEXT NOT NULL DEFAULT ''")
+        if "ip_label" not in cl_cols:
+            conn.execute("ALTER TABLE comment_leads ADD COLUMN ip_label TEXT NOT NULL DEFAULT ''")
+        if "lead_tier" not in cl_cols:
+            conn.execute("ALTER TABLE comment_leads ADD COLUMN lead_tier TEXT NOT NULL DEFAULT ''")
 
 
 def init_db(conn: sqlite3.Connection, *, demo: bool | None = None) -> None:

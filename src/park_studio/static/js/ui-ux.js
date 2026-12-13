@@ -104,7 +104,7 @@
 
   document.addEventListener('pointerdown', e => {
     if (e.button !== 0) return;
-    const target = e.target.closest('.btn, .lg-tab, .lg-subtab, .lg-btn, .seg button, .utab, .ps-sel-btn, .ps-sel-opt, .src-row, .wd-chip');
+    const target = e.target.closest('.btn, .lg-tab, .lg-subtab, .lg-btn, .ceo-pill-btn, .seg button, .utab, .ps-sel-btn, .ps-sel-opt, .src-row, .wd-chip');
     if (!target || target.disabled) return;
     PS.fx.tap();
     if (target.matches('.btn, .seg button, .ps-sel-btn')) {
@@ -132,9 +132,12 @@
   };
 
   const ROUTE_LABELS = [
+    ['/api/ceo/logs', '正在记录 CEO 闭环决策…'],
+    ['/api/ceo', '正在加载 CEO 经营闭环与三类资源池…'],
     ['/api/ops/avatar/profile', '正在向抖音提交分身人设审核…'],
     ['/api/ops/avatar/scene', '正在切换抖音 AI 分身场景…'],
     ['/api/ops/avatar', '正在同步抖音 AI 分身实时状态…'],
+    ['/api/ops/comments/scan-cdp', '正在从抖音创作者后台扫描评论与主页简介…'],
     ['/api/ops/comments/open-creator', '正在专用 Chrome 打开抖音评论管理…'],
     ['/api/ops/comments/reclassify', '正在重新归类评论商机…'],
     ['/api/ops/comments', '正在处理评论数据…'],

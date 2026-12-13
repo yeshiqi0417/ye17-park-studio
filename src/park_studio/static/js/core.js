@@ -257,24 +257,25 @@
     PS.toast(cur === 'dark' ? '已切换深色模式' : '已切换浅色模式');
   };
 
-  // 六大顶层悬浮玻璃胶囊 Tab：[ 中控 | 选题 | 剪辑 | 发布 | 复盘 | 运营 ]
+  // 六大顶层悬浮玻璃胶囊 Tab：[ 今天 | 选题 | 剪辑 | 发布 | 自动获客 | 经营 ] + 右上角常驻 CEO (Loop Designer)
   const WS_LIST = [
-    { key: 'hub',     name: '中控', icon: 'dashboard', def: '#dashboard' },
-    { key: 'topic',   name: '选题', icon: 'star',      def: '#source' },
-    { key: 'cut',     name: '剪辑', icon: 'film',      def: '#cut' },
-    { key: 'publish', name: '发布', icon: 'send',      def: '#pub-confirm' },
-    { key: 'review',  name: '复盘', icon: 'chart',     def: '#review' },
-    { key: 'ops',     name: '运营', icon: 'spark',     def: '#ops' },
+    { key: 'today',    name: '今天',     icon: 'dashboard', def: '#today' },
+    { key: 'topic',    name: '选题',     icon: 'star',      def: '#source' },
+    { key: 'cut',      name: '剪辑',     icon: 'film',      def: '#cut' },
+    { key: 'publish',  name: '发布',     icon: 'send',      def: '#pub-confirm' },
+    { key: 'ops',      name: '自动获客', icon: 'users',     def: '#ops' },
+    { key: 'business', name: '经营',     icon: 'chart',     def: '#business' },
   ];
 
   function wsOf(active) {
-    if (['dashboard', 'home', 'pipeline'].includes(active)) return 'hub';
+    if (['today'].includes(active)) return 'today';
     if (['source', 'feed', 'chai', 'pool', 'write', 'audit', 'scripts', 'done'].includes(active)) return 'topic';
     if (['cut-todo', 'cut', 'cut-done', 'materials'].includes(active)) return 'cut';
     if (['pub-todo', 'pub-pack', 'pub-confirm', 'pub-sent'].includes(active)) return 'publish';
-    if (['review', 'conversion'].includes(active)) return 'review';
     if (['ops', 'ops-avatar', 'clients'].includes(active)) return 'ops';
-    return 'more';
+    if (['business', 'dashboard', 'home', 'pipeline', 'review', 'conversion'].includes(active)) return 'business';
+    if (['ceo', 'wendy'].includes(active)) return 'ceo';
+    return 'today';
   }
 
   // 统一工厂流水线进度条（把一条内容 Item 的全生命周期直观串起来：写稿 → 审稿 → 开拍剪辑 → 标题封面 → 发布 → 复盘）
@@ -319,13 +320,16 @@
     const kbN = PS.S.kb?.folders?.length || 0;
     const clientN = (PS.S.clients || []).length;
 
-    if (ws === 'hub') {
+    if (ws === 'today') {
+      return [];
+    }
+    if (ws === 'business') {
       const pipeActiveN = (PS.S.pipeline?.counts?.active) ?? (PS.S.lifecycle || []).filter(x => x.currentStage !== 'review' && !x.archived).length;
-      const pipeTrashN = (PS.S.pipeline?.counts?.trash) ?? 0;
-      const badgeTxt = pipeActiveN ? `${pipeActiveN} 进行中` : (pipeTrashN ? `回收站 ${pipeTrashN}` : '');
       return [
-        { id: 'dashboard', label: '总览',           href: '#dashboard', on: ['dashboard', 'home'].includes(active) },
-        { id: 'pipeline',  label: '流水线 · 回收站', href: '#pipeline',  on: active === 'pipeline', count: badgeTxt },
+        { id: 'business',  label: '经营与收款归因',  href: '#business',  on: active === 'business' },
+        { id: 'dashboard', label: '全平台中控大屏',  href: '#dashboard', on: ['dashboard', 'home'].includes(active) },
+        { id: 'review',    label: '同龄与抖音复盘',  href: '#review',    on: ['review', 'conversion'].includes(active) },
+        { id: 'pipeline',  label: '流水线 · 回收站', href: '#pipeline',  on: active === 'pipeline', count: pipeActiveN ? `${pipeActiveN} 进行中` : '' },
       ];
     }
     if (ws === 'topic') {
@@ -545,6 +549,9 @@
             </nav>
 
             <div class="top-right">
+              <a class="lg-btn lg-island ceo-pill-btn" id="ceoNavBtn" href="#ceo" title="CEO（Loop Designer）· Objective Function、Chain of Evals、三类资源调度与产出沉淀日志">
+                <span class="ceo-dot" aria-hidden="true"></span><span class="lbl">CEO</span>
+              </a>
               <button type="button" class="lg-btn lg-island circ" id="cmdkBtn" title="搜索页面和选题 (⌘K)" aria-label="搜索">${PS.icon('search')}</button>
               <button type="button" class="lg-btn lg-island circ" id="soundQuickBtn" title="点击微音效开关" aria-label="点击微音效开关"></button>
               <button type="button" class="lg-btn lg-island" id="langQuickBtn" title="切换界面语言 (中 / EN)" aria-label="切换界面语言 (中 / EN)" style="font-size:12px;font-weight:700;padding:0 11px;min-width:38px;justify-content:center">${PS.lang === 'en' ? '中文' : 'EN'}</button>
@@ -663,6 +670,7 @@
       el.classList.toggle('on', isOn);
       el.setAttribute('aria-selected', isOn ? 'true' : 'false');
     });
+    document.getElementById('ceoNavBtn')?.classList.toggle('on', ['ceo', 'wendy'].includes(active));
     document.getElementById('sysNavBtn')?.classList.toggle('on', ['settings', 'position', 'clients', 'site', 'kb', 'releases'].includes(active));
     document.getElementById('moreMenuBtn')?.classList.toggle('on', false);
     updateChromeBadges();
@@ -701,9 +709,7 @@
   let mainObs = null;
   PS.shell = function (active, crumbs, inner, widthMode = '') {
     ensureChrome();
-    const mode = ['today','wendy','business'].includes(active);
-    document.body.classList.toggle('focused-studio', mode);
-    document.querySelectorAll('.daily-nav a').forEach(a=>a.classList.toggle('current',a.hash==='#'+active));
+    document.body.classList.remove('focused-studio');
     PS.localizeDom?.(document.getElementById('chromeTop'));
     const ws = wsOf(active);
     PS._lastWs = ws;

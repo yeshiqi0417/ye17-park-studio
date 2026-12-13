@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import business, jobs, preferences, receipts, today
+from . import business, ceo_loop, jobs, preferences, receipts, today
 from . import ai, benchmarks, cdp, config, covers, cutter, daemon, dailies, db, deps, editroom, events, materials, metrics, mcp_server, operations, platform_cli, platforms, proactive, projects, publisher, studiopos, vault, workflow
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -1214,6 +1214,39 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
             return {"ok": True, "url": url, "transport": "cdp"}
         except Exception as exc:
             raise HTTPException(502, f"打开专用 Chrome 失败：{exc}") from exc
+
+    @app.get("/api/ceo")
+    def api_ceo_overview() -> dict[str, Any]:
+        return ceo_loop.get_ceo_overview(conn)
+
+    @app.post("/api/ceo/logs")
+    def api_ceo_log_append(req: dict[str, Any]) -> dict[str, Any]:
+        try:
+            row = ceo_loop.append_ceo_log(
+                conn,
+                title=str(req.get("title") or ""),
+                summary_md=str(req.get("summaryMd") or req.get("summary") or ""),
+                category=str(req.get("category") or "decision"),
+                slot_time=str(req.get("slotTime") or ""),
+                log_date=str(req.get("logDate") or ""),
+            )
+            return {"ok": True, "item": row, "ceo": ceo_loop.get_ceo_overview(conn)}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/ops/comments/scan-cdp")
+    async def api_ops_comments_scan_cdp(req: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = req or {}
+        cfg = config.load_config()
+        try:
+            return await operations.scan_douyin_comments_cdp(
+                conn,
+                cfg,
+                work_id=str(body.get("workId") or "").strip(),
+                max_scrolls=int(body.get("maxScrolls") or 38),
+            )
+        except Exception as exc:
+            raise HTTPException(502, f"CDP 扫描抖音评论失败：{exc}") from exc
 
     @app.post("/api/ops/comments/reclassify")
     def api_ops_comments_reclassify() -> dict[str, Any]:
