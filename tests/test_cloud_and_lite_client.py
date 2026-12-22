@@ -180,3 +180,21 @@ def test_lite_end_to_end_local_edit_covers_and_phone_qr_handoff(tmp_path, monkey
         assert client.get(f"/handoff/{tok}/video").status_code == 200
         if (p_data.get("covers") or {}).get("9x16"):
             assert client.get(f"/handoff/{tok}/cover/9x16").status_code == 200
+
+    # 5) Silent video (no audio track, e.g. screen recording) must upload and render cleanly without 500
+    ff = lite_client.find_ffmpeg()
+    if ff:
+        silent_mp4 = tmp_path / "silent.mp4"
+        cp = subprocess.run(
+            [ff, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=duration=1.5:size=320x240:rate=25", "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-y", str(silent_mp4)],
+            capture_output=True, text=True, timeout=20,
+        )
+        assert cp.returncode == 0
+        p2 = client.post("/api/lite/projects", json={"title": "无声录屏"}).json()["project"]
+        with silent_mp4.open("rb") as f:
+            up2 = client.post(f"/api/lite/projects/{p2['id']}/upload-video", files={"file": ("silent.mp4", f, "video/mp4")})
+        assert up2.status_code == 200
+        assert up2.json()["project"]["videoInfo"]["hasAudio"] is False
+        rnd2 = client.post(f"/api/lite/projects/{p2['id']}/render", json={"dropIdx": [], "burnSubs": False, "aspect": "9x16"})
+        assert rnd2.status_code == 200
+        assert Path(rnd2.json()["project"]["outputVideoPath"]).is_file()

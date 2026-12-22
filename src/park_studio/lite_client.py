@@ -177,6 +177,49 @@ def make_qr_svg(data: str) -> str:
         return f'<div style="padding:16px;background:#fff;color:#111;border-radius:12px;font-size:12px;word-break:break-all">{html.escape(data)}</div>'
 
 
+def probe_video_lite(path: Path) -> dict[str, Any]:
+    """Resilient video probe supporting BOTH talking-head videos AND silent screen recordings / B-roll."""
+    if not path.is_file():
+        raise FileNotFoundError(f"找不到视频文件：{path}")
+    size_mb = round(path.stat().st_size / (1024 * 1024), 2)
+    try:
+        info = cutter.probe_video(path)
+        return {**info, "hasAudio": True, "sizeMb": size_mb}
+    except Exception:
+        pass
+
+    ffprobe = shutil.which("ffprobe") or str(Path(find_ffmpeg() or "ffmpeg").with_name("ffprobe"))
+    if not ffprobe or not Path(ffprobe).is_file():
+        return {"duration": 0.0, "width": 0, "height": 0, "fps": 30.0, "hasAudio": False, "sizeMb": size_mb}
+    cp = subprocess.run(
+        [ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    if cp.returncode != 0:
+        raise ValueError("无法解析该视频文件，请确认文件未损坏（支持 mp4 / mov / m4v / mkv / webm）")
+    meta = json.loads(cp.stdout or "{}")
+    streams = meta.get("streams") or []
+    v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if not v_stream:
+        raise ValueError("该文件不包含有效视频画面")
+    dur = float((meta.get("format") or {}).get("duration") or v_stream.get("duration") or 0.0)
+    w = int(v_stream.get("width") or 0)
+    h = int(v_stream.get("height") or 0)
+    fps = 30.0
+    rfr = str(v_stream.get("avg_frame_rate") or v_stream.get("r_frame_rate") or "30/1")
+    if "/" in rfr:
+        try:
+            num, den = rfr.split("/", 1)
+            if float(den) > 0:
+                fps = round(float(num) / float(den), 2)
+        except Exception:
+            pass
+    return {"duration": round(dur, 2), "width": w, "height": h, "fps": fps, "hasAudio": a_stream is not None, "sizeMb": size_mb}
+
+
 def extract_compressed_audio(video_path: Path, out_mp3: Path) -> dict[str, Any]:
     """Extract a small mono 48kbps 16kHz MP3 locally so 2GB 4K videos never upload to cloud."""
     ff = find_ffmpeg()
@@ -638,7 +681,10 @@ def build_lite_router(cloud_store: cloud_server.CloudStore) -> APIRouter:
         vp = Path(req.videoPath).expanduser().resolve()
         if not vp.is_file():
             raise HTTPException(404, f"找不到本机视频文件：{vp}")
-        info = cutter.probe_video(vp)
+        try:
+            info = probe_video_lite(vp)
+        except Exception as exc:
+            raise HTTPException(400, str(exc)) from exc
         p["videoPath"] = str(vp)
         p["videoInfo"] = info
         if p["title"] in ("未命名作品", "新视频作品"):
@@ -649,14 +695,14 @@ def build_lite_router(cloud_store: cloud_server.CloudStore) -> APIRouter:
 
     @router.post("/api/lite/projects/{proj_id}/upload-video")
     async def api_lite_upload_video(proj_id: str, file: UploadFile = File(...)) -> dict[str, Any]:
-        """Drag-and-drop video file into workspace (enforces 150MB cap in public hosted mode)."""
+        """Drag-and-drop video file into workspace (supports silent videos + enforces 150MB cap in public mode)."""
         try:
             p = load_project(proj_id)
         except FileNotFoundError as exc:
             raise HTTPException(404, str(exc)) from exc
         ext = Path(file.filename or "raw.mp4").suffix.lower() or ".mp4"
-        if ext not in (".mp4", ".mov", ".m4v", ".mkv", ".webm"):
-            raise HTTPException(400, f"暂不支持的视频格式：{ext}（请拖入 mp4 / mov / m4v）")
+        if ext not in (".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".ts"):
+            raise HTTPException(400, f"暂不支持的视频格式：{ext}（请拖入 mp4 / mov / m4v / mkv / webm）")
         max_bytes = 150 * 1024 * 1024 if _is_public_hosted() else 4 * 1024 * 1024 * 1024
         dest = _proj_dir(proj_id) / f"source{ext}"
         written = 0
@@ -667,9 +713,17 @@ def build_lite_router(cloud_store: cloud_server.CloudStore) -> APIRouter:
                     dest.unlink(missing_ok=True)
                     raise HTTPException(413, "公网体验版单条视频上限 150MB；下载本地客户端可不限大小零上传剪辑 4K 原片")
                 f.write(chunk)
-        info = cutter.probe_video(dest)
+        try:
+            info = probe_video_lite(dest)
+        except Exception as exc:
+            dest.unlink(missing_ok=True)
+            raise HTTPException(400, str(exc)) from exc
         p["videoPath"] = str(dest)
         p["videoInfo"] = info
+        p["lines"] = []
+        p["dropIdx"] = []
+        p["outputVideoPath"] = ""
+        p["outputInfo"] = None
         if p["title"] in ("未命名作品", "新视频作品") and file.filename:
             p["title"] = Path(file.filename).stem[:60]
         p["step"] = max(int(p.get("step") or 1), 2)
@@ -687,6 +741,8 @@ def build_lite_router(cloud_store: cloud_server.CloudStore) -> APIRouter:
         vp = Path(str(p.get("videoPath") or ""))
         if not vp.is_file():
             raise HTTPException(400, "请先拖入或选择本机原片视频")
+        if p.get("videoInfo") and p["videoInfo"].get("hasAudio") is False:
+            raise HTTPException(400, "这条视频不包含音轨（属于无声录屏/纯画面素材），无需转写，可直接点「本地极速出片」或进入第 3 步生成标题与封面")
         pdir = _proj_dir(proj_id)
         audio_mp3 = pdir / "extracted_audio.mp3"
         try:
@@ -749,8 +805,8 @@ def build_lite_router(cloud_store: cloud_server.CloudStore) -> APIRouter:
         lines = list(p.get("lines") or [])
         drop_set = set(int(i) for i in req.dropIdx)
 
-        # Build plan_data compatible with cutter.render_rough_cut (1-based sentence IDs)
-        if lines:
+        has_audio = bool((p.get("videoInfo") or {}).get("hasAudio", True))
+        if lines and has_audio:
             sents = [
                 {
                     "id": i + 1,
@@ -773,17 +829,23 @@ def build_lite_router(cloud_store: cloud_server.CloudStore) -> APIRouter:
                 aspect=str(req.aspect or "keep"),
             )
         else:
-            # No transcript yet: fast local hardware/stream re-encode with faststart for mobile handoff
+            # Fast FFmpeg re-encode with aspect handling + faststart (works for BOTH silent & voiced videos!)
             ff = find_ffmpeg()
             if not ff:
                 raise HTTPException(500, "未检测到 FFmpeg")
-            cmd = [ff, "-hide_banner", "-loglevel", "error", "-i", str(vp), "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-c:a", "aac", "-movflags", "+faststart", "-y", str(out_mp4)]
+            vf_args: list[str] = []
+            if req.aspect == "9x16":
+                vf_args = ["-vf", "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black"]
+            elif req.aspect == "16x9":
+                vf_args = ["-vf", "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black"]
+            audio_args = ["-c:a", "aac"] if has_audio else ["-an"]
+            cmd = [ff, "-hide_banner", "-loglevel", "error", "-i", str(vp), *vf_args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p", *audio_args, "-movflags", "+faststart", "-y", str(out_mp4)]
             cp = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
             if cp.returncode != 0 or not out_mp4.is_file():
                 raise HTTPException(500, f"本地导出失败：{(cp.stderr or '')[:240]}")
-            res = {"output": str(out_mp4), "keptSegments": 1}
+            res = {"output": str(out_mp4), "keptSegments": 1, "hasAudio": has_audio}
 
-        info = cutter.probe_video(out_mp4)
+        info = probe_video_lite(out_mp4)
         p["dropIdx"] = sorted(drop_set)
         for ln in p.get("lines") or []:
             ln["drop"] = int(ln.get("idx", -1)) in drop_set

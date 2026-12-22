@@ -199,9 +199,10 @@
       <section class="lt-card">
         <div class="lt-dropzone" id="dropZone">
           <div style="font-size:32px;margin-bottom:8px">🎬</div>
-          <div style="font-size:16px;font-weight:720;margin-bottom:6px">拖拽原片视频到这里，或点击选择本机视频</div>
-          <div class="lt-sub">支持 .mp4 / .mov / .m4v · 视频仅保存在本机工作目录，绝不上传至云端服务器</div>
-          <input type="file" id="fileInput" accept=".mp4,.mov,.m4v,.mkv,.webm" style="display:none">
+          <div style="font-size:16px;font-weight:720;margin-bottom:6px">${S.busy === 'upload' ? `正在导入视频… ${S.uploadPct || 0}%` : '拖拽原片视频到这里，或点击选择视频文件'}</div>
+          <div class="lt-sub">${S.engine?.publicHosted ? '支持 .mp4 / .mov / .m4v / .mkv / .webm（含无声录屏 · 公测版单条上限 150MB）' : '支持 .mp4 / .mov / .m4v / .mkv / .webm（含无声录屏 · 仅保存在本机，绝不上传云端）'}</div>
+          ${S.busy === 'upload' ? `<div style="max-width:340px;margin:14px auto 0;height:6px;border-radius:99px;background:var(--line);overflow:hidden"><div id="uploadProgBar" style="height:100%;width:${S.uploadPct || 5}%;background:var(--accent);transition:width .15s"></div></div>` : ''}
+          <input type="file" id="fileInput" accept=".mp4,.mov,.m4v,.mkv,.webm,.avi,.ts,video/*" style="display:none">
         </div>
         ${S.engine?.publicHosted ? '' : `<div class="lt-row" style="margin-top:14px">
           <input class="lt-input lt-grow lt-mono" id="localPathInput" placeholder="或者直接粘贴本机视频绝对路径（零拷贝直接引用，适合 4K 大原片）">
@@ -220,7 +221,8 @@
           <video class="lt-video" controls playsinline src="/api/lite/projects/${encodeURIComponent(p.id)}/media?kind=${hasOut ? 'output' : 'source'}&t=${Date.now()}"></video>
           <div class="lt-row">
             <span class="lt-pill lt-mono">${info.width || '—'}×${info.height || '—'}</span>
-            <span class="lt-pill lt-mono">原片 ${info.duration ? Number(info.duration).toFixed(1) + 's' : '—'}</span>
+            <span class="lt-pill lt-mono">原片 ${info.duration ? Number(info.duration).toFixed(1) + 's' : '—'}${info.sizeMb ? ` · ${info.sizeMb} MB` : ''}</span>
+            ${info.hasAudio === false ? '<span class="lt-pill warn">无音轨（纯画面/录屏）</span>' : ''}
             ${p.audioInfo ? `<span class="lt-pill good lt-mono">已抽音频 ${p.audioInfo.sizeMb} MB</span>` : ''}
             ${hasOut ? `<span class="lt-pill accent lt-mono">成片 ${outInfo.duration ? Number(outInfo.duration).toFixed(1) + 's' : '就绪'}</span>` : ''}
           </div>
@@ -627,19 +629,43 @@
   async function uploadVideoFile(file) {
     if (!file || !S.proj) return;
     S.busy = 'upload';
+    S.uploadPct = 2;
     render();
-    toast(`正在导入本机视频：${file.name}…`);
+    toast(`正在导入视频：${file.name}…`);
     try {
       const fd = new FormData();
       fd.append('file', file);
-      const res = await api('POST', `/api/lite/projects/${encodeURIComponent(S.proj.id)}/upload-video`, fd);
+      const res = await new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', `/api/lite/projects/${encodeURIComponent(S.proj.id)}/upload-video`);
+        try {
+          const tok = localStorage.getItem('ps:cloudToken') || '';
+          if (tok) xhr.setRequestHeader('Authorization', `Bearer ${tok}`);
+        } catch (_) {}
+        xhr.upload.onprogress = ev => {
+          if (ev.lengthComputable && ev.total > 0) {
+            S.uploadPct = Math.max(2, Math.min(98, Math.round((ev.loaded / ev.total) * 100)));
+            const bar = document.getElementById('uploadProgBar');
+            if (bar) bar.style.width = `${S.uploadPct}%`;
+          }
+        };
+        xhr.onload = () => {
+          let data = {};
+          try { data = JSON.parse(xhr.responseText || '{}'); } catch (_) {}
+          if (xhr.status >= 200 && xhr.status < 300) resolve(data);
+          else reject(new Error(data.detail || data.error || `上传失败 (HTTP ${xhr.status})`));
+        };
+        xhr.onerror = () => reject(new Error('网络中断，视频上传失败'));
+        xhr.send(fd);
+      });
       S.proj = res.project;
       await refreshStatus();
-      toast('原片已导入本地工作目录（未上传云端） ✓', 'good');
+      toast(S.proj.videoInfo?.hasAudio === false ? '无声视频已导入 ✓（可直接裁剪比例导出或做封面）' : '原片已导入 ✓', 'good');
     } catch (err) {
       toast(err.message, 'warn');
     } finally {
       S.busy = '';
+      S.uploadPct = 0;
       render();
     }
   }
