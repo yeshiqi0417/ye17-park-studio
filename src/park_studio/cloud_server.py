@@ -429,6 +429,14 @@ def _run_cloud_llm(prompt: str, *, system: str = "") -> str:
             timeout=60,
         )
         return str(res.get("text") or "")
+    if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
+        res = ai.run_prompt(
+            prompt,
+            system=system,
+            cfg={"aiBackend": "gemini-api", "aiModel": model or "gemini-2.5-flash"},
+            timeout=60,
+        )
+        return str(res.get("text") or "")
     cfg = config.load_config()
     res = ai.run_prompt(prompt, system=system, cfg=cfg, timeout=60)
     return str(res.get("text") or "")
@@ -762,8 +770,11 @@ def build_cloud_router(store: CloudStore) -> APIRouter:
     return router
 
 
-def create_cloud_app(db_path: Path | None = None) -> FastAPI:
-    """Create a standalone deployable Cloud SaaS FastAPI app."""
+def create_cloud_app(db_path: Path | None = None, *, with_lite: bool = False) -> FastAPI:
+    """Create a standalone deployable Cloud SaaS FastAPI app (optionally with public Lite demo UI)."""
+    from fastapi.responses import FileResponse
+    from fastapi.staticfiles import StaticFiles
+
     app = FastAPI(title="Park Studio Cloud SaaS", version="0.8.0")
     app.add_middleware(
         CORSMiddleware,
@@ -774,4 +785,19 @@ def create_cloud_app(db_path: Path | None = None) -> FastAPI:
     )
     store = CloudStore(db_path=db_path)
     app.include_router(build_cloud_router(store))
+    if with_lite:
+        from . import lite_client
+
+        app.include_router(lite_client.build_lite_router(store))
+        static_dir = Path(__file__).resolve().parent / "static"
+        app.mount("/css", StaticFiles(directory=str(static_dir / "css")), name="css")
+        app.mount("/js", StaticFiles(directory=str(static_dir / "js")), name="js")
+        app.mount("/img", StaticFiles(directory=str(static_dir / "img")), name="img")
+
+        @app.get("/")
+        @app.get("/lite")
+        @app.get("/lite/")
+        def public_lite_index():
+            return FileResponse(static_dir / "lite.html", headers={"Cache-Control": "no-store"})
+
     return app

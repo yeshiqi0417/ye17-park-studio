@@ -130,19 +130,25 @@ def detect_lan_ip() -> str:
     return "127.0.0.1"
 
 
+def _is_public_hosted() -> bool:
+    return os.environ.get("PARK_STUDIO_PUBLIC_HOSTED", "").strip().lower() in ("1", "true", "yes")
+
+
 def detect_local_engine(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     cfg = cfg or config.load_config()
     ff = find_ffmpeg()
     env_info = cutter.check_env(cfg)
+    pub = _is_public_hosted()
     return {
         "ok": True,
         "os": py_platform.system(),
         "arch": py_platform.machine(),
         "ffmpegReady": bool(ff),
-        "ffmpegPath": ff or "",
-        "localWhisper": env_info.get("transcribeEngine") or "",
-        "lanIp": detect_lan_ip(),
-        "mode": "cloud+local",
+        "ffmpegPath": "" if pub else (ff or ""),
+        "localWhisper": "" if pub else (env_info.get("transcribeEngine") or ""),
+        "lanIp": "" if pub else detect_lan_ip(),
+        "publicHosted": pub,
+        "mode": "public-cloud-demo" if pub else "cloud+local",
     }
 
 
@@ -536,6 +542,9 @@ def build_lite_router(cloud_store: cloud_server.CloudStore) -> APIRouter:
     @router.put("/api/lite/config")
     def api_lite_config(req: LiteCloudConfigReq) -> dict[str, Any]:
         patch = {k: v for k, v in req.model_dump().items() if v is not None}
+        if _is_public_hosted():
+            # In public multi-user demo mode, never let remote visitors override global server config
+            return {"ok": True, "config": {"uiMode": "lite", "publicHosted": True}}
         merged = config.save_config(patch)
         return {"ok": True, "config": {k: merged.get(k) for k in ("uiMode", "cloudApiUrl", "cloudUserEmail", "brandName", "partnerCode")}}
 
@@ -594,11 +603,14 @@ def build_lite_router(cloud_store: cloud_server.CloudStore) -> APIRouter:
             except Exception:
                 pass
         tok = _tok(authorization, cfg)
+        auto_tok = ""
         if not tok:
             # Auto-provision a zero-friction trial account if user jumped straight in!
             tr = _call_cloud_api("POST", "/cloud/api/auth/quick-trial", {"partnerCode": cfg.get("partnerCode") or ""}, token="", cfg=cfg, cloud_store=cloud_store)
             tok = str(tr["token"])
-            config.save_config({"cloudToken": tok, "cloudUserEmail": tr["user"]["email"]})
+            auto_tok = tok
+            if not _is_public_hosted():
+                config.save_config({"cloudToken": tok, "cloudUserEmail": tr["user"]["email"]})
         res = _call_cloud_api(
             "POST",
             "/cloud/api/ai/teardown",
@@ -613,10 +625,12 @@ def build_lite_router(cloud_store: cloud_server.CloudStore) -> APIRouter:
             p["title"] = str(p["teardown"]["title"])[:60]
         p["step"] = max(int(p.get("step") or 1), 2)
         save_project(p)
-        return {"ok": True, "project": p, "creditsRemaining": res.get("creditsRemaining")}
+        return {"ok": True, "project": p, "creditsRemaining": res.get("creditsRemaining"), "token": auto_tok}
 
     @router.post("/api/lite/projects/{proj_id}/attach-video")
     def api_lite_attach_video(proj_id: str, req: LiteAttachVideoReq) -> dict[str, Any]:
+        if _is_public_hosted():
+            raise HTTPException(403, "公网体验模式禁止读取服务器路径，请直接拖拽上传短视频进行测试")
         try:
             p = load_project(proj_id)
         except FileNotFoundError as exc:
@@ -635,7 +649,7 @@ def build_lite_router(cloud_store: cloud_server.CloudStore) -> APIRouter:
 
     @router.post("/api/lite/projects/{proj_id}/upload-video")
     async def api_lite_upload_video(proj_id: str, file: UploadFile = File(...)) -> dict[str, Any]:
-        """Drag-and-drop video file into local client workspace (writes directly to local disk)."""
+        """Drag-and-drop video file into workspace (enforces 150MB cap in public hosted mode)."""
         try:
             p = load_project(proj_id)
         except FileNotFoundError as exc:
@@ -643,9 +657,15 @@ def build_lite_router(cloud_store: cloud_server.CloudStore) -> APIRouter:
         ext = Path(file.filename or "raw.mp4").suffix.lower() or ".mp4"
         if ext not in (".mp4", ".mov", ".m4v", ".mkv", ".webm"):
             raise HTTPException(400, f"暂不支持的视频格式：{ext}（请拖入 mp4 / mov / m4v）")
+        max_bytes = 150 * 1024 * 1024 if _is_public_hosted() else 4 * 1024 * 1024 * 1024
         dest = _proj_dir(proj_id) / f"source{ext}"
+        written = 0
         with dest.open("wb") as f:
             while chunk := await file.read(1024 * 1024):
+                written += len(chunk)
+                if written > max_bytes:
+                    dest.unlink(missing_ok=True)
+                    raise HTTPException(413, "公网体验版单条视频上限 150MB；下载本地客户端可不限大小零上传剪辑 4K 原片")
                 f.write(chunk)
         info = cutter.probe_video(dest)
         p["videoPath"] = str(dest)
@@ -790,10 +810,13 @@ def build_lite_router(cloud_store: cloud_server.CloudStore) -> APIRouter:
             transcript = json.dumps(p["teardown"], ensure_ascii=False)
 
         tok = _tok(authorization, cfg)
+        auto_tok = ""
         if not tok:
             tr = _call_cloud_api("POST", "/cloud/api/auth/quick-trial", {"partnerCode": cfg.get("partnerCode") or ""}, token="", cfg=cfg, cloud_store=cloud_store)
             tok = str(tr["token"])
-            config.save_config({"cloudToken": tok, "cloudUserEmail": tr["user"]["email"]})
+            auto_tok = tok
+            if not _is_public_hosted():
+                config.save_config({"cloudToken": tok, "cloudUserEmail": tr["user"]["email"]})
         res = _call_cloud_api(
             "POST",
             "/cloud/api/ai/package",
@@ -836,7 +859,7 @@ def build_lite_router(cloud_store: cloud_server.CloudStore) -> APIRouter:
             )
         except Exception:
             pass
-        return {"ok": True, "project": p, "creditsRemaining": res.get("creditsRemaining")}
+        return {"ok": True, "project": p, "creditsRemaining": res.get("creditsRemaining"), "token": auto_tok}
 
     @router.post("/api/lite/projects/{proj_id}/handoff")
     def api_lite_create_handoff(proj_id: str, request: Request) -> dict[str, Any]:
@@ -850,15 +873,23 @@ def build_lite_router(cloud_store: cloud_server.CloudStore) -> APIRouter:
         save_project(p)
         _HANDOFF_TOKENS[token] = proj_id
 
-        port = request.url.port or 8792
-        lan_ip = detect_lan_ip()
-        lan_url = f"http://{lan_ip}:{port}/handoff/{token}"
-        local_url = f"http://127.0.0.1:{port}/handoff/{token}"
+        fwd_proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip()
+        fwd_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
+        if _is_public_hosted() or (fwd_host and not fwd_host.startswith(("127.0.0.1", "localhost"))):
+            pub_base = f"{fwd_proto}://{fwd_host}"
+            lan_url = f"{pub_base}/handoff/{token}"
+            local_url = lan_url
+        else:
+            port = request.url.port or 8792
+            lan_ip = detect_lan_ip()
+            lan_url = f"http://{lan_ip}:{port}/handoff/{token}"
+            local_url = f"http://127.0.0.1:{port}/handoff/{token}"
         return {
             "ok": True,
             "token": token,
             "lanUrl": lan_url,
             "localUrl": local_url,
+            "publicHosted": _is_public_hosted(),
             "qrSvg": make_qr_svg(lan_url),
         }
 

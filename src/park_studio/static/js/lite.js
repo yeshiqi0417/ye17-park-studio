@@ -29,6 +29,10 @@
 
   async function api(method, url, body) {
     const opts = { method, headers: {} };
+    try {
+      const tok = localStorage.getItem('ps:cloudToken') || '';
+      if (tok) opts.headers['Authorization'] = `Bearer ${tok}`;
+    } catch (_) {}
     if (body instanceof FormData) {
       opts.body = body;
     } else if (body !== undefined) {
@@ -38,6 +42,9 @@
     const r = await fetch(url, opts);
     const data = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(data.detail || data.error || `HTTP ${r.status}`);
+    if (data && data.token) {
+      try { localStorage.setItem('ps:cloudToken', data.token); } catch (_) {}
+    }
     return data;
   }
 
@@ -196,10 +203,10 @@
           <div class="lt-sub">支持 .mp4 / .mov / .m4v · 视频仅保存在本机工作目录，绝不上传至云端服务器</div>
           <input type="file" id="fileInput" accept=".mp4,.mov,.m4v,.mkv,.webm" style="display:none">
         </div>
-        <div class="lt-row" style="margin-top:14px">
+        ${S.engine?.publicHosted ? '' : `<div class="lt-row" style="margin-top:14px">
           <input class="lt-input lt-grow lt-mono" id="localPathInput" placeholder="或者直接粘贴本机视频绝对路径（零拷贝直接引用，适合 4K 大原片）">
           <button class="lt-btn" id="btnAttachPath" ${S.busy ? 'disabled' : ''}>零拷贝导入路径</button>
-        </div>
+        </div>`}
       </section>` : `
       <div class="lt-grid2">
         <section class="lt-card lt-stack">
@@ -369,9 +376,9 @@
               <div class="lt-stack lt-grow">
                 <div class="lt-pill good"><span class="lt-dot"></span>二维码已就绪</div>
                 <div style="font-size:13.5px;line-height:1.65;color:var(--ink-2)">
-                  1. 确保手机和这台电脑在同一个 Wi-Fi；<br>
-                  2. 手机相机或微信扫描左侧二维码；<br>
-                  3. 在手机页面一键保存视频、保存封面、复制各平台文案直接发布！
+                  ${ho.publicHosted
+                    ? '1. 手机微信或相机直接扫描左侧二维码（支持 4G/5G/Wi-Fi）；<br>2. 在手机页面一键保存视频、保存三比例封面；<br>3. 一键复制各平台文案直接发布到抖音/小红书！'
+                    : '1. 确保手机和这台电脑在同一个 Wi-Fi；<br>2. 手机相机或微信扫描左侧二维码；<br>3. 在手机页面一键保存视频、保存封面、复制各平台文案直接发布！'}
                 </div>
                 <div class="lt-mono" style="font-size:11.5px;color:var(--ink-3);word-break:break-all">${esc(ho.lanUrl)}</div>
                 <div class="lt-row">
@@ -499,6 +506,7 @@
 
       root.querySelector('#mGoPlans')?.addEventListener('click', () => { tab = 'plans'; draw(); });
       root.querySelector('#mLogout')?.addEventListener('click', async () => {
+        try { localStorage.removeItem('ps:cloudToken'); } catch (_) {}
         await api('PUT', '/api/lite/config', { cloudToken: '', cloudUserEmail: '' });
         S.cloudUser = null;
         root.innerHTML = '';
@@ -508,6 +516,7 @@
       root.querySelector('#mQuickTrial')?.addEventListener('click', async () => {
         const partnerCode = root.querySelector('#mPartnerCode')?.value.trim() || '';
         const res = await api('POST', '/cloud/api/auth/quick-trial', { partnerCode });
+        try { localStorage.setItem('ps:cloudToken', res.token); } catch (_) {}
         await api('PUT', '/api/lite/config', { cloudToken: res.token, cloudUserEmail: res.user.email, partnerCode });
         await refreshStatus();
         root.innerHTML = '';
@@ -520,6 +529,7 @@
         const partnerCode = root.querySelector('#mPartnerCode')?.value.trim() || '';
         try {
           const res = await api('POST', `/cloud/api/auth/${kind}`, { email, password, partnerCode });
+          try { localStorage.setItem('ps:cloudToken', res.token); } catch (_) {}
           await api('PUT', '/api/lite/config', { cloudToken: res.token, cloudUserEmail: res.user.email, partnerCode });
           await refreshStatus();
           root.innerHTML = '';
@@ -602,7 +612,7 @@
             ${S.cloudUser ? `⚡ ${S.cloudUser.credits} 点 · ${esc(S.cloudUser.display_name || '已登录')}` : '登录 / 领 100 点'}
           </button>
           <button class="lt-btn s ghost" id="btnTheme" title="切换深浅主题">◐</button>
-          <a class="lt-btn s ghost" href="/" title="切换到完整专业工作台">专业版 ↗</a>
+          ${S.engine?.publicHosted ? '<span class="lt-pill good"><span class="lt-dot"></span>公测体验版</span>' : '<a class="lt-btn s ghost" href="/" title="切换到完整专业工作台">专业版 ↗</a>'}
         </div>
       </header>
 

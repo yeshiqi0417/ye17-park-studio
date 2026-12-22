@@ -179,15 +179,19 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8792)
     parser.add_argument("--dir", default=str(STATIC_DIR))
+    parser.add_argument("--with-lite", action="store_true", help="cloud 模式下同时托管隔离版 /lite 公测界面")
     args = parser.parse_args()
 
     if args.command == "cloud":
+        import os
         import uvicorn
         from .cloud_server import create_cloud_app
 
+        if args.with_lite:
+            os.environ.setdefault("PARK_STUDIO_PUBLIC_HOSTED", "1")
         c_port = args.port if args.port != 8792 else 8793
-        c_app = create_cloud_app()
-        print(f"Park Studio Cloud SaaS 已启动：http://{args.host}:{c_port}/cloud/api/health", flush=True)
+        c_app = create_cloud_app(with_lite=bool(args.with_lite))
+        print(f"Park Studio Cloud SaaS 已启动：http://{args.host}:{c_port}{'/lite' if args.with_lite else '/cloud/api/health'}", flush=True)
         uvicorn.run(c_app, host=args.host, port=c_port, log_level="warning")
         return
 
