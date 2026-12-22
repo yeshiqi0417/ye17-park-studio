@@ -104,6 +104,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "codexCoverModel": "",          # 棚拍封面 image_gen 使用的 Codex 模型（留空则走本机 Codex 默认）
     "defaultPlatformTags": {},      # 各平台默认固定话题预设（如 {"douyin": ["抖音精选app", ...]}）
     "learnLinks": True,
+    "uiMode": "pro",                # pro（完整工作台）| lite（面向普通用户的 4 步极简版）
+    "cloudApiUrl": "",              # 云端 SaaS 地址（留空默认直连本机内置 /cloud 演示或填 https://api.your-domain.com）
+    "cloudToken": "",               # 云端 SaaS 登录态 Bearer Token
+    "cloudUserEmail": "",           # 云端登录邮箱
+    "brandName": "Park Studio Lite",# 白标品牌名（方便渠道合伙人 OEM 定制）
+    "brandTagline": "云端 AI + 本地极速剪辑 · 3 分钟出成片",
+    "partnerCode": "",              # 渠道合伙人邀请码 / 分成归因码
     "modules": {
         "source": True,
         "clients": True,

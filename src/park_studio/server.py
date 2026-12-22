@@ -173,13 +173,23 @@ def cmd_mcp(action: str, target: str = "") -> int:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Park Studio — 开源本地内容生产线与多平台运营中控")
-    parser.add_argument("command", nargs="?", default="serve", choices=["serve", "check", "doctor", "cookies", "mcp", "static"])
+    parser.add_argument("command", nargs="?", default="serve", choices=["serve", "cloud", "check", "doctor", "cookies", "mcp", "static"])
     parser.add_argument("subarg1", nargs="?", default="")
     parser.add_argument("subarg2", nargs="?", default="")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8792)
     parser.add_argument("--dir", default=str(STATIC_DIR))
     args = parser.parse_args()
+
+    if args.command == "cloud":
+        import uvicorn
+        from .cloud_server import create_cloud_app
+
+        c_port = args.port if args.port != 8792 else 8793
+        c_app = create_cloud_app()
+        print(f"Park Studio Cloud SaaS 已启动：http://{args.host}:{c_port}/cloud/api/health", flush=True)
+        uvicorn.run(c_app, host=args.host, port=c_port, log_level="warning")
+        return
 
     if args.command in ("check", "doctor"):
         raise SystemExit(cmd_doctor(host=args.host, port=args.port))

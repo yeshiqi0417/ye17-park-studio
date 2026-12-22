@@ -9,12 +9,13 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import business, ceo_loop, jobs, preferences, receipts, today
+from . import business, ceo_loop, cloud_server, jobs, lite_client, preferences, receipts, today
 from . import ai, benchmarks, cdp, config, covers, cutter, daemon, dailies, db, deps, editroom, events, materials, metrics, mcp_server, operations, platform_cli, platforms, proactive, projects, publisher, studiopos, vault, workflow
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -449,9 +450,26 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
                 watcher.stop()
 
     app = FastAPI(title="Park Studio", version=__version__, lifespan=_lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.middleware("http")
+    async def _pna_header(request: Request, call_next):
+        resp = await call_next(request)
+        if request.headers.get("access-control-request-private-network") == "true":
+            resp.headers["Access-Control-Allow-Private-Network"] = "true"
+        return resp
 
     business.register(app,conn)
     daily = today.register(app,conn,queue)
+    cloud_store = cloud_server.CloudStore()
+    app.include_router(cloud_server.build_cloud_router(cloud_store))
+    app.include_router(lite_client.build_lite_router(cloud_store))
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
@@ -3120,6 +3138,11 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
     @app.get("/")
     def index():
         return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-store"})
+
+    @app.get("/lite")
+    @app.get("/lite/")
+    def lite_index():
+        return FileResponse(STATIC_DIR / "lite.html", headers={"Cache-Control": "no-store"})
 
     queue.handlers.update({
         "transcribe":lambda cid,p:api_cut_transcribe(cid,CutTranscribeReq(**p)),

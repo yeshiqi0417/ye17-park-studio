@@ -602,6 +602,8 @@
       host.insertAdjacentHTML('beforeend', `<div class="lg-menu" role="menu">
         <div class="rp-lbl">系统与创作者中枢</div>
         <a href="#today">今日执行</a><a href="#wendy">Wendy</a><a href="#business">经营与归因</a>
+        <a href="/lite">${PS.icon('spark', 'sm')}简洁版 Lite（普通用户 / 合作演示） <span class="pill good" style="margin-left:auto">4步出片</span></a>
+        <div class="rp-sep"></div>
         <a href="#settings">${PS.icon('sliders', 'sm')}系统与体检 <span class="sub" style="margin-left:auto;font-size:11px">${onlineN}/${activeN}</span></a>
         <a href="#position">${PS.icon('star', 'sm')}我的定位</a>
         <a href="#clients">${PS.icon('users', 'sm')}咨询客户 ${(PS.S.clients || []).length ? `<span class="sub" style="margin-left:auto;font-size:11px">${PS.S.clients.length}</span>` : ''}</a>

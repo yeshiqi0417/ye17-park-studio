@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Park Studio Lite · 云端 AI + 本地极速剪辑</title>
+<link rel="icon" href="/img/park-avatar.webp" type="image/webp">
+<script>
+try {
+  var t = localStorage.getItem('ps:theme');
+  document.documentElement.dataset.theme = (t === 'light' || t === 'dark') ? t : 'dark';
+} catch (e) {
+  document.documentElement.dataset.theme = 'dark';
+}
+</script>
+<link rel="stylesheet" href="/css/lite.css?v=2">
+</head>
+<body>
+<div id="liteApp"></div>
+<div id="liteModalRoot"></div>
+<div id="liteToasts" aria-live="polite"></div>
+<script src="/js/lite.js?v=3"></script>
+</body>
+</html>

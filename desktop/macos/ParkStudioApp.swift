@@ -8,7 +8,13 @@ final class ParkStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private var serverProcess: Process?
     private var activePort: Int = 8792
     private var isBootstrappingVenv = false
-    private var baseURL: URL { URL(string: "http://127.0.0.1:\(activePort)/")! }
+    private var startPath: String {
+        (Bundle.main.object(forInfoDictionaryKey: "ParkStudioStartPath") as? String) ?? "/"
+    }
+    private var baseURL: URL {
+        let clean = startPath.hasPrefix("/") ? startPath : "/\(startPath)"
+        return URL(string: "http://127.0.0.1:\(activePort)\(clean)")!
+    }
 
     private var dataDirURL: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".park-studio", isDirectory: true)
@@ -355,12 +361,20 @@ final class ParkStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: pyBin)
-        proc.arguments = ["-m", "park_studio.server", "serve", "--host", "127.0.0.1", "--port", "\(activePort)"]
+        let bindHost = (startPath == "/lite") ? "0.0.0.0" : "127.0.0.1"
+        proc.arguments = ["-m", "park_studio.server", "serve", "--host", bindHost, "--port", "\(activePort)"]
         var env = ProcessInfo.processInfo.environment
         if fm.fileExists(atPath: resSrc) {
             env["PYTHONPATH"] = resSrc
         } else if !envSrc.isEmpty && fm.fileExists(atPath: envSrc) {
             env["PYTHONPATH"] = envSrc
+        }
+        if let resPath = Bundle.main.resourcePath {
+            let bundledFF = "\(resPath)/bin/ffmpeg"
+            if fm.isExecutableFile(atPath: bundledFF) {
+                env["PARK_STUDIO_FFMPEG"] = bundledFF
+                env["PATH"] = "\(resPath)/bin:" + (env["PATH"] ?? "")
+            }
         }
         env["PYTHONUNBUFFERED"] = "1"
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + (env["PATH"] ?? "")
