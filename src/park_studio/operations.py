@@ -1199,10 +1199,13 @@ OPS_PLATFORMS: tuple[dict[str, str], ...] = (
 OPS_PLATFORM_MAP: dict[str, dict[str, str]] = {p["id"]: p for p in OPS_PLATFORMS}
 
 _DM_NOISE_PAT = re.compile(
-    r"^(你好|您好|hi|hello|哈喽|在吗|谢谢|感谢|点赞|关注了|已关注|收到|好的|ok|👍+|🙏+|系统通知|官方消息|关注了你)$",
+    r"^(你好|您好|hi|hello|哈喽|在吗|谢谢|谢谢你|谢谢啦|感谢|感谢感谢|好的谢谢|好的感谢|收到谢谢|点赞|关注了|已关注|收到|好的|好哒|好滴|好的呢|嗯嗯|ok|👍+|🙏+|系统通知|官方消息|关注了你)$",
     re.I,
 )
-_DM_SPAM_PAT = re.compile(r"(代运营|买粉|刷量|兼职日结|招代理|互粉互赞|加群领福利|推广合作vx)", re.I)
+_DM_SPAM_PAT = re.compile(
+    r"(代运营|买粉|刷量|兼职日结|招代理|互粉互赞|加群领福利|推广合作vx|小红薯个人运营|账号权重不高|帮你起号|开发商推出|折扣房源|大平层|单价只有|对方账号异常|已被限制登录|消息无法送达)",
+    re.I,
+)
 
 
 def ensure_ops_hub_tables(conn: sqlite3.Connection) -> None:
@@ -1413,12 +1416,67 @@ def upsert_dm_messages(conn: sqlite3.Connection, platform: str, rows: list[dict[
 
 def _clean_display_name(raw_name: str) -> str:
     name = re.sub(r"^[@\s]+", "", str(raw_name or "")).strip()
-    if not name or name in ("抖音用户", "用户", "私信用户", "小红书用户"):
+    # 去掉列表省略截断导致的未闭合括号后缀（如 "十七佳（美术专转本有课"）
+    name = re.sub(r"[（(\[【][^）)\]】]*$", "", name).strip()
+    if not name or name in ("抖音用户", "用户", "私信用户", "小红书用户", "用户已注销"):
         return ""
     # 过滤纯数字/无意义默认编号
     if re.fullmatch(r"[\d_.-]{5,}", name) or re.match(r"^用户\d{4,}$", name):
         return ""
     return name[:16]
+
+
+def _parse_cn_rel_time(label: str, now_ts: int | None = None) -> int:
+    """将小红书/中文站常见的相对时间（昨天 23:15 / 03-18 / 2小时前 / 星期二）粗略解析为 unix 秒。"""
+    now = int(now_ts or time.time())
+    s = (label or "").strip()
+    if not s:
+        return now
+    dt = datetime.fromtimestamp(now)
+    m = re.match(r"^(\d+)\s*分钟前$", s)
+    if m:
+        return now - int(m.group(1)) * 60
+    m = re.match(r"^(\d+)\s*小时前$", s)
+    if m:
+        return now - int(m.group(1)) * 3600
+    m = re.match(r"^(\d+)\s*天前$", s)
+    if m:
+        return now - int(m.group(1)) * 86400
+    m = re.match(r"^(?:昨天|昨日)(?:\s+(\d{1,2}):(\d{2}))?$", s)
+    if m:
+        hh, mm = int(m.group(1) or 12), int(m.group(2) or 0)
+        try:
+            t = dt.replace(hour=hh, minute=mm, second=0, microsecond=0).timestamp() - 86400
+            return int(t)
+        except Exception:
+            return now - 86400
+    m = re.match(r"^前天(?:\s+(\d{1,2}):(\d{2}))?$", s)
+    if m:
+        hh, mm = int(m.group(1) or 12), int(m.group(2) or 0)
+        try:
+            t = dt.replace(hour=hh, minute=mm, second=0, microsecond=0).timestamp() - 172800
+            return int(t)
+        except Exception:
+            return now - 172800
+    m = re.match(r"^(\d{1,2}):(\d{2})$", s)
+    if m:
+        try:
+            t = dt.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0).timestamp()
+            return int(t)
+        except Exception:
+            return now
+    m = re.match(r"^(?:(\d{4})[-/.])?(\d{1,2})[-/.](\d{1,2})$", s)
+    if m:
+        yy = int(m.group(1) or dt.year)
+        mo, dd = int(m.group(2)), int(m.group(3))
+        try:
+            cand = datetime(yy, mo, dd, 12, 0, 0)
+            if not m.group(1) and cand.timestamp() > now + 86400:
+                cand = datetime(yy - 1, mo, dd, 12, 0, 0)
+            return int(cand.timestamp())
+        except Exception:
+            return now
+    return now
 
 
 def _extract_bio_tag(bio: str) -> str:
@@ -1491,7 +1549,19 @@ def build_personalized_reply(
             "text": f"{hi}{bg}很欢迎交流，{dm_tail.replace('方向', '合作场景和目标')}",
         }
 
-    # 3. 求清单 / 开源 / 工具 / 怎么部署
+    # 3. 求工作台 / 开源地址 / GitHub
+    if any(k in low for k in ("工作台", "开源", "github", "park studio")):
+        if is_dm:
+            return {
+                "hint": "发开源工作台 + 顺手问场景",
+                "text": f"{hi}{bg}Park Studio 开源工作台的地址和上手步骤我这就发你；顺便问下你现在是自己在做内容，还是想用 AI 搭产品变现？",
+            }
+        return {
+            "hint": "给工作台私信口令 + 问卡点",
+            "text": f"{hi}{bg}开源工作台的地址和上手说明直接点头像私信发「工作台」就行，顺便也可以说说你现在卡在哪一步。",
+        }
+
+    # 4. 求清单 / 资料 / 教程 / 怎么部署
     if any(k in low for k in _LIST_KEYWORDS) or intent_tag == "求清单/教程":
         if is_dm:
             return {
@@ -2120,110 +2190,254 @@ async def scan_ops_platform_cdp(
             errors.append(f"抖音私信: {exc}")
 
     elif pid == "xhs":
-        cm_js = """(() => {
-          const out = [];
-          const sels = '.container .item, .notification-item, [class*="mention-item"], [class*="comment-item"], .tabs-content-container > div > div';
-          for (const el of Array.from(document.querySelectorAll(sels)).slice(0, 40)) {
-            const lines = (el.innerText || '').split('\\n').map(s => s.trim()).filter(s => s && !/^(回复|删除|赞|收藏|评论和@|赞和收藏|新增关注)$/.test(s));
-            if (lines.length >= 2 && lines[1].length >= 2) {
-              out.push({ authorName: lines[0].slice(0, 40), text: lines.slice(1).join(' ').slice(0, 260), workTitle: '小红书通知' });
-            }
-          }
-          return out;
-        })()"""
-        dm_js = """(() => {
-          const out = [];
-          const rows = document.querySelectorAll('[class*="conversation"], [class*="chat-item"], [class*="session-item"], [class*="contact-item"]');
-          for (const el of Array.from(rows).slice(0, 30)) {
-            const lines = (el.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
-            if (lines.length >= 2) {
-              out.push({ senderName: lines[0].slice(0, 40), text: lines.slice(1).join(' ').slice(0, 240) });
-            }
-          }
-          return out;
-        })()"""
+        # 小红书主站：必须先经 /explore 初始化签名上下文再 SPA 点击「通知」→「评论和@」；私信需进入 /chat 并展开「陌生人消息」
+        import asyncio as _aio
+        import urllib.request as _ureq
+        import websockets as _ws
+        from . import cdp as _cdp
+
+        st_c = _cdp.chrome_status(cfg)
+        if not st_c.get("online"):
+            st_c = _cdp.ensure_chrome(cfg, foreground=True)
+        port_c = int(st_c.get("port") or 9333)
+        req_c = _ureq.Request(f"http://127.0.0.1:{port_c}/json/new?about:blank", method="PUT")
+        tab_c = json.loads(_ureq.urlopen(req_c, timeout=5).read().decode())
+        tid_c, ws_c = tab_c["id"], tab_c["webSocketDebuggerUrl"]
+        mid_c, futs_c, pending_c, mention_bodies = 0, {}, {}, []
         try:
-            r_cm = await _scan_tab_cdp(
-                cfg,
-                url=spec["commentUrl"],
-                login_hints=("/login",),
-                js_extract=cm_js,
-                wait_s=6.0,
-                api_url_hints=("you/mentions", "comment/list", "notification"),
-                bring_to_front=True,
-            )
-            if r_cm.get("authExpired"):
-                auth_expired = True
-            if r_cm.get("blockedCaptcha"):
-                blocked_captcha = True
-            norm: list[dict[str, Any]] = []
-            # 优先从拦截到的 XHS 官方 mentions API JSON 解析
-            for ab in r_cm.get("apiBodies") or []:
-                data = (ab.get("data") or {}).get("data") or {}
-                for ml in (data.get("message_list") or data.get("comments") or []):
-                    if not isinstance(ml, dict):
-                        continue
-                    u = ml.get("user_info") or ml.get("user") or {}
-                    ci = ml.get("comment_info") or {}
-                    ii = ml.get("item_info") or {}
-                    text = str(ci.get("content") or ml.get("content") or ml.get("title") or "").strip()
-                    author = str(u.get("nickname") or "小红书用户").strip()
-                    cid = str(ci.get("id") or ml.get("id") or "").strip()
-                    wid = str(ii.get("id") or "xhs_notif").strip()
-                    wtitle = str(ii.get("content") or ii.get("title") or "小红书笔记").strip()[:60]
-                    ts = int(ml.get("time") or ci.get("create_time") or time.time())
-                    if cid and text:
-                        norm.append({
-                            "work_id": wid,
-                            "comment_id": cid,
-                            "work_title": wtitle,
-                            "author_name": author,
-                            "text": text,
-                            "comment_ts": ts,
-                        })
-            if not norm and r_cm.get("items"):
-                now_ts = int(time.time())
-                for it in r_cm["items"]:
-                    if it.get("authorName") and it.get("text"):
-                        norm.append({
-                            "work_id": "xhs_notif",
-                            "comment_id": _hl.sha1(f"xhs:{it['authorName']}:{it['text']}".encode()).hexdigest()[:14],
-                            "work_title": it.get("workTitle") or "小红书笔记",
-                            "author_name": it["authorName"],
-                            "text": it["text"],
-                            "comment_ts": now_ts,
-                        })
-            if norm:
-                comments_saved += upsert_platform_comments(conn, "xhs", norm)["saved"]
-        except Exception as exc:
-            errors.append(f"小红书评论: {exc}")
-        if not auth_expired and not blocked_captcha:
-            try:
-                r_dm = await _scan_tab_cdp(
-                    cfg,
-                    url=spec["dmUrl"],
-                    login_hints=("/login",),
-                    js_extract=dm_js,
-                    wait_s=5.5,
-                    api_url_hints=("im/", "chat", "conversation", "message"),
-                )
-                if r_dm.get("items"):
+            async with _ws.connect(ws_c, max_size=32 * 1024 * 1024) as ws:
+                async def send_c(m: str, p: dict[str, Any] | None = None) -> dict[str, Any]:
+                    nonlocal mid_c
+                    mid_c += 1
+                    i = mid_c
+                    fut: _aio.Future[Any] = _aio.get_running_loop().create_future()
+                    futs_c[i] = fut
+                    await ws.send(json.dumps({"id": i, "method": m, "params": p or {}}))
+                    return await _aio.wait_for(fut, timeout=20.0)
+
+                async def grab_mention(rid: str) -> None:
+                    try:
+                        rb = await send_c("Network.getResponseBody", {"requestId": rid})
+                        body = rb.get("body", "")
+                        if body and body.strip().startswith("{"):
+                            mention_bodies.append(json.loads(body))
+                    except Exception:
+                        pass
+
+                async def reader_c() -> None:
+                    async for raw in ws:
+                        msg = json.loads(raw)
+                        if "id" in msg:
+                            fut = futs_c.pop(msg["id"], None)
+                            if fut and not fut.done():
+                                if "error" in msg:
+                                    fut.set_exception(RuntimeError(str(msg["error"])))
+                                else:
+                                    fut.set_result(msg.get("result", {}))
+                        else:
+                            m = msg.get("method", "")
+                            p = msg.get("params", {})
+                            if m == "Network.responseReceived":
+                                resp_obj = p.get("response") or {}
+                                u = str(resp_obj.get("url") or "")
+                                mime = str(resp_obj.get("mimeType") or "").lower()
+                                status_code = int(resp_obj.get("status") or 0)
+                                if "you/mentions" in u.lower() and status_code == 200 and "json" in mime:
+                                    pending_c[p["requestId"]] = u
+                            elif m == "Network.loadingFinished":
+                                rid = p.get("requestId")
+                                if rid in pending_c:
+                                    pending_c.pop(rid, None)
+                                    _aio.create_task(grab_mention(rid))
+
+                rt_c = _aio.create_task(reader_c())
+                await send_c("Page.enable")
+                await send_c("Network.enable")
+                await send_c("Runtime.enable")
+                try:
+                    await send_c("Page.bringToFront")
+                except Exception:
+                    pass
+
+                async def eval_c(expr: str) -> Any:
+                    r = await send_c("Runtime.evaluate", {"expression": expr, "returnByValue": True, "awaitPromise": True})
+                    return (r.get("result") or {}).get("value")
+
+                # 1) 等 /explore Vue 水合完成后再 SPA 点击「通知」→「评论和@」（不可在 SSR 未水合时抢点，否则会退化为硬跳转）
+                await send_c("Page.navigate", {"url": "https://www.xiaohongshu.com/explore"})
+                notif_clicked = False
+                for _ in range(16):
+                    await _aio.sleep(0.5)
+                    href_now = str(await eval_c("location.href") or "").lower()
+                    if "/login" in href_now:
+                        auth_expired = True
+                        break
+                    hydrated = await eval_c("Boolean(document.readyState === 'complete' && document.querySelectorAll('section.note-item, #exploreFeeds section, .feeds-container section').length >= 3)")
+                    if hydrated:
+                        await _aio.sleep(0.8)
+                        clicked = await eval_c("""(() => {
+                          const a = Array.from(document.querySelectorAll('a')).find(x => (x.getAttribute('href')||'').includes('/notification'));
+                          if (a) { a.click(); return true; }
+                          return false;
+                        })()""")
+                        if clicked:
+                            notif_clicked = True
+                            break
+                if not auth_expired:
+                    if not notif_clicked:
+                        await eval_c("""(() => {
+                          const a = Array.from(document.querySelectorAll('a')).find(x => (x.getAttribute('href')||'').includes('/notification'));
+                          if (a) a.click();
+                        })()""")
+                    await _aio.sleep(2.0)
+                    for _ in range(10):
+                        if mention_bodies:
+                            break
+                        tab_ok = await eval_c("""(() => {
+                          const item = Array.from(document.querySelectorAll('.reds-tab-item, .tab-item, div, span, button')).find(e => (e.innerText||'').trim() === '评论和@');
+                          if (item) { item.click(); return true; }
+                          return false;
+                        })()""")
+                        await _aio.sleep(0.8)
+                        if tab_ok:
+                            break
+                    for _ in range(14):
+                        await _aio.sleep(0.5)
+                        if any(((mb.get("data") or {}).get("message_list")) for mb in mention_bodies):
+                            await _aio.sleep(0.5)
+                            break
+                        has_dom = await eval_c("Boolean(/评论了你的笔记|回复了你的评论|@了你/.test(document.body?.innerText || ''))")
+                        if has_dom:
+                            await _aio.sleep(0.5)
+                            break
+
+                    # 解析拦截到的 you/mentions JSON + DOM 兜底
+                    norm_cm: list[dict[str, Any]] = []
+                    for mb in mention_bodies:
+                        mlist = ((mb.get("data") or {}).get("message_list")) or []
+                        for ml in mlist:
+                            if not isinstance(ml, dict):
+                                continue
+                            u = ml.get("user_info") or {}
+                            ci = ml.get("comment_info") or {}
+                            ii = ml.get("item_info") or {}
+                            text = str(ci.get("content") or ml.get("title") or "").strip()
+                            author = str(u.get("nickname") or "小红书用户").strip()
+                            cid = str(ci.get("id") or ml.get("id") or "").strip()
+                            wid = str(ii.get("id") or "xhs_notif").strip()
+                            wtitle = str(ii.get("content") or ii.get("title") or "小红书笔记").strip()[:60]
+                            ts = int(ml.get("time") or 0)
+                            if ts > 10**12:
+                                ts = ts // 1000
+                            if cid and text:
+                                norm_cm.append({
+                                    "work_id": wid,
+                                    "comment_id": cid,
+                                    "work_title": wtitle,
+                                    "author_name": author,
+                                    "text": text,
+                                    "comment_ts": ts or int(time.time()),
+                                })
+                    if not norm_cm:
+                        dom_cm = await eval_c("""(() => {
+                          const out = [];
+                          const seen = new Set();
+                          for (const el of document.querySelectorAll('*')) {
+                            if (el.children.length === 0 && /评论了你的笔记|回复了你的评论|@了你/.test(el.textContent || '')) {
+                              let card = el;
+                              for (let i = 0; i < 6 && card.parentElement; i++) {
+                                card = card.parentElement;
+                                if ((card.innerText || '').includes('回复') && card.parentElement && card.parentElement.children.length >= 2) break;
+                              }
+                              const lines = (card.innerText || '').split('\\n').map(s => s.trim()).filter(s => s && !/^(回复|你的粉丝|作者)$/.test(s));
+                              const metaIdx = lines.findIndex(l => /评论了你的笔记|回复了你的评论|@了你/.test(l));
+                              if (metaIdx >= 1 && lines[metaIdx + 1]) {
+                                const author = lines[0].replace(/\\s*你的粉丝$/, '').trim();
+                                const text = lines.slice(metaIdx + 1).join(' ').trim();
+                                const key = author + '::' + text;
+                                if (author && text && !seen.has(key)) {
+                                  seen.add(key);
+                                  out.push({ authorName: author.slice(0, 40), text: text.slice(0, 280) });
+                                }
+                              }
+                            }
+                          }
+                          return out.slice(0, 40);
+                        })()""")
+                        now_ts = int(time.time())
+                        for it in (dom_cm or []):
+                            norm_cm.append({
+                                "work_id": "xhs_notif",
+                                "comment_id": _hl.sha1(f"xhs:{it['authorName']}:{it['text']}".encode()).hexdigest()[:14],
+                                "work_title": "小红书评论和@",
+                                "author_name": it["authorName"],
+                                "text": it["text"],
+                                "comment_ts": now_ts,
+                            })
+                    if norm_cm:
+                        comments_saved += upsert_platform_comments(conn, "xhs", norm_cm)["saved"]
+
+                    # 2) 进入小红书私信页（/chat）抓主会话 + 展开「陌生人消息」子列表
+                    await send_c("Page.navigate", {"url": spec["dmUrl"]})
+                    await _aio.sleep(4.5)
+                    dm_rows = await eval_c("""(async () => {
+                      const grab = (isStranger) => Array.from(document.querySelectorAll('.xhs-im-conv-item')).map(el => ({
+                        name: (el.querySelector('.xhs-im-conv-item__name')?.innerText || '').trim(),
+                        summary: (el.querySelector('.xhs-im-conv-item__summary-text')?.innerText || '').trim(),
+                        time: (el.querySelector('.xhs-im-conv-item__time, [class*="time"]')?.innerText || '').trim(),
+                        unread: (el.querySelector('[class*="badge"], [class*="unread"], [class*="count"]')?.innerText || '').trim(),
+                        isStranger,
+                      })).filter(x => x.name && x.summary);
+                      const mainList = grab(false);
+                      const strangerBtn = Array.from(document.querySelectorAll('.xhs-im-conv-item')).find(el => (el.innerText || '').includes('陌生人消息'));
+                      let strangerList = [];
+                      if (strangerBtn) {
+                        strangerBtn.click();
+                        await new Promise(r => setTimeout(r, 1800));
+                        strangerList = grab(true);
+                      }
+                      return [...strangerList, ...mainList];
+                    })()""")
                     now_ts = int(time.time())
-                    norm_dm = [
-                        {
-                            "thread_id": _hl.sha1(f"xhs:{it['senderName']}".encode()).hexdigest()[:12],
-                            "message_id": _hl.sha1(f"xhs:{it['senderName']}:{it['text']}".encode()).hexdigest()[:14],
-                            "sender_name": it["senderName"],
-                            "text": it["text"],
-                            "msg_ts": now_ts,
+                    norm_dm: list[dict[str, Any]] = []
+                    seen_dm: set[str] = set()
+                    for it in (dm_rows or []):
+                        name = str(it.get("name") or "").strip()
+                        summ = str(it.get("summary") or "").strip()
+                        if not name or not summ:
+                            continue
+                        # 跳过文件夹入口、官方推广号、已注销账号、群聊与系统招呼
+                        if name in ("陌生人消息", "薯条小助手", "小红书官方", "系统通知", "消息通知", "用户已注销"):
+                            continue
+                        if not it.get("isStranger") and ("群" in name or re.match(r"^[^:：]{1,16}[:：]\s*@", summ)):
+                            continue
+                        if summ in ("我们已相互关注，开始聊天吧", "[表情]", "[图片]") or "对方账号异常" in summ or "已被限制登录" in summ:
+                            continue
+                        key = f"{name}::{summ}"
+                        if key in seen_dm:
+                            continue
+                        seen_dm.add(key)
+                        msg_ts = _parse_cn_rel_time(str(it.get("time") or ""), now_ts)
+                        norm_dm.append({
+                            "thread_id": _hl.sha1(f"xhs:{name}".encode()).hexdigest()[:12],
+                            "message_id": _hl.sha1(f"xhs:{name}:{summ}".encode()).hexdigest()[:14],
+                            "sender_name": name,
+                            "text": summ,
+                            "context_summary": "陌生人私信" if it.get("isStranger") else "好友私信",
+                            "msg_ts": msg_ts,
                             "url": spec["dmUrl"],
-                        }
-                        for it in r_dm["items"]
-                        if it.get("senderName") and it.get("text")
-                    ]
-                    dms_saved += upsert_dm_messages(conn, "xhs", norm_dm)["saved"]
-            except Exception as exc:
-                errors.append(f"小红书私信: {exc}")
+                        })
+                    if norm_dm:
+                        dms_saved += upsert_dm_messages(conn, "xhs", norm_dm)["saved"]
+
+                rt_c.cancel()
+        except Exception as exc:
+            errors.append(f"小红书: {exc}")
+        finally:
+            try:
+                _ureq.urlopen(f"http://127.0.0.1:{port_c}/json/close/{tid_c}", timeout=3)
+            except Exception:
+                pass
 
     elif pid == "channels":
         # 直接在视频号助手域内探测 auth_data + comment_list（准确识别 300333 登录失效）
