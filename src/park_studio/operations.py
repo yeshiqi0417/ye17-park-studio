@@ -1411,6 +1411,141 @@ def upsert_dm_messages(conn: sqlite3.Connection, platform: str, rows: list[dict[
     return {"saved": saved, "needsNew": needs_new}
 
 
+def _clean_display_name(raw_name: str) -> str:
+    name = re.sub(r"^[@\s]+", "", str(raw_name or "")).strip()
+    if not name or name in ("抖音用户", "用户", "私信用户", "小红书用户"):
+        return ""
+    # 过滤纯数字/无意义默认编号
+    if re.fullmatch(r"[\d_.-]{5,}", name) or re.match(r"^用户\d{4,}$", name):
+        return ""
+    return name[:16]
+
+
+def _extract_bio_tag(bio: str) -> str:
+    """从主页简介里提炼一句干净、不啰嗦的背景标签（≤16 字），用于页面展示与融入回复。"""
+    s = re.sub(r"\s+", " ", str(bio or "")).strip()
+    if not s:
+        return ""
+    # 去掉联系方式和纯符号
+    s = re.sub(r"(?:vx|微信|绿泡泡|地球号|商务合作|合作联系|邮箱)[^，。|/｜\n]{0,30}", "", s, flags=re.I)
+    parts = [p.strip(" ·•|-｜—，。！!？?") for p in re.split(r"[|｜/。\n；;，,]+", s) if p.strip(" ·•|-｜—，。！!？?")]
+    for p in parts:
+        if 2 <= len(p) <= 18 and not re.fullmatch(r"[\d\W]+", p):
+            return p
+    return (parts[0][:16] + "…") if parts else ""
+
+
+def _looks_english(text: str) -> bool:
+    s = str(text or "").strip()
+    if not s:
+        return False
+    zh = len(re.findall(r"[\u4e00-\u9fff]", s))
+    en = len(re.findall(r"[A-Za-z]", s))
+    return en >= 8 and zh == 0
+
+
+def build_personalized_reply(
+    *,
+    author_name: str,
+    author_bio: str,
+    text: str,
+    kind: str = "comment",
+    intent_tag: str = "",
+    platform: str = "douyin",
+) -> dict[str, str]:
+    """结合对方姓名、主页背景与具体发言，生成 1 句直接可发的高质量合规回复 + 简短回复思路。"""
+    name = _clean_display_name(author_name)
+    bio_tag = _extract_bio_tag(author_bio)
+    raw = (text or "").strip()
+    low = raw.lower()
+    is_dm = kind == "dm"
+
+    if _looks_english(raw) or (platform == "x" and _looks_english(f"{author_name} {raw}")):
+        hi = f"Hi {name}, " if name else "Hi, "
+        bg = f"saw you're working on {bio_tag} — " if bio_tag else ""
+        if any(k in low for k in ("collab", "partner", "consult", "price", "hire", "work together")):
+            return {
+                "hint": "Acknowledge background + ask for goal",
+                "text": f"{hi}{bg}happy to connect. Share a quick 2-line overview of what you're building and where you're stuck, and I'll reply with concrete next steps.",
+            }
+        return {
+            "hint": "Direct answer + open follow-up",
+            "text": f"{hi}{bg}thanks for reaching out! What's the main bottleneck you're trying to solve right now?",
+        }
+
+    hi = f"{name}你好，" if name else "你好，"
+    bg = f"看你在做{bio_tag}，" if bio_tag else ""
+    dm_tail = "方便直接在这里发我两句话聊聊你现在的现状吗？" if is_dm else "方便点头像私信发我两句话说说你现在的方向吗？"
+
+    # 1. 明确问咨询交付 / 怎么收费 / 咨询解决什么问题
+    if any(k in low for k in ("交付", "解答什么", "咨询", "陪跑", "1v1", "一对一", "多少钱", "报价", "收费", "定价")):
+        return {
+            "hint": "直答交付边界 + 邀说现状",
+            "text": f"{hi}{bg}我的 1v1 咨询不是泛泛聊天，核心交付就两件事：帮你定出能收钱的后端产品结构，再拆出可执行的前端获客路径。{dm_tail}",
+        }
+
+    # 2. 合作 / 定制 / 企业落地
+    if any(k in low for k in ("合作", "对接", "定制", "企业", "团队", "商务", "约聊")) or intent_tag == "求合作/对接":
+        return {
+            "hint": "确认背景 + 邀说合作场景",
+            "text": f"{hi}{bg}很欢迎交流，{dm_tail.replace('方向', '合作场景和目标')}",
+        }
+
+    # 3. 求清单 / 开源 / 工具 / 怎么部署
+    if any(k in low for k in _LIST_KEYWORDS) or intent_tag == "求清单/教程":
+        if is_dm:
+            return {
+                "hint": "兑现资料 + 顺手问场景",
+                "text": f"{hi}{bg}整理好的资料和步骤我这就发你；顺便问下你现在是自己做内容，还是想用 AI 搭产品变现？",
+            }
+        return {
+            "hint": "给私信口令 + 顺手问场景",
+            "text": f"{hi}{bg}整理好的清单和说明直接点头像私信发「清单」就行，顺便也可以说说你现在卡在哪一步。",
+        }
+
+    # 4. 痛点 / 变现 / 流量提问
+    if any(k in low for k in _PAIN_KEYWORDS) or any(k in low for k in _QUESTION_HINTS) or intent_tag == "痛点提问":
+        return {
+            "hint": "先给判断 + 反问 1 句卡点",
+            "text": f"{hi}{bg}这个问题挺关键，多数人卡住往往不是工具不够，而是没先锁死谁愿意为结果付钱。你现在主要卡在流量，还是不知道卖什么？",
+        }
+
+    # 5. 私信常规消息 / 其他
+    if is_dm:
+        return {
+            "hint": "友好承接 + 聚焦需求",
+            "text": f"{hi}{bg}收到消息了，方便简单说下你最想解决的具体问题吗？我针对性回你。",
+        }
+    return {
+        "hint": "轻量互动 + 留对话口",
+        "text": f"{hi}{bg}感谢留言，你平时落地这一块最常卡在哪个环节？",
+    }
+
+
+_BOILERPLATE_MARKERS = (
+    "马上发你",
+    "我马上回你",
+    "主页简介里啦",
+    "把整理好的内容发你",
+    "感谢三连，整理好的资料",
+    "核心交付就两件事：帮你定出",
+    "我的 1v1 咨询不是泛泛聊天",
+    "完整清单和开源地址我放在主页简介",
+    "卡点往往不在工具本身",
+    "太真实了，花钱堆算力",
+    "感谢留言，整理好的内容",
+    "主页简介和置顶里有更完整的框架",
+    "这个点很有意思，你现在实际落地",
+)
+
+
+def _is_generic_boilerplate(draft: str) -> bool:
+    s = (draft or "").strip()
+    if not s:
+        return True
+    return any(m in s for m in _BOILERPLATE_MARKERS)
+
+
 def build_ops_hub(conn: sqlite3.Connection, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     """构建简洁版 4 平台聚合运营面板数据（默认只推需要回复的评论+私信，可一键展开全部）。"""
     ensure_ops_hub_tables(conn)
@@ -1481,7 +1616,16 @@ def build_ops_hub(conn: sqlite3.Connection, cfg: dict[str, Any] | None = None) -
             s_boss_cnt += 1
         elif tier == "A" and not is_done:
             a_boss_cnt += 1
-        draft = str(r["draft_reply"] or "")
+        raw_draft = str(r["draft_reply"] or "")
+        pers = build_personalized_reply(
+            author_name=str(r["sender_name"] or ""),
+            author_bio=str(r["sender_bio"] or ""),
+            text=str(r["text"] or ""),
+            kind="dm",
+            intent_tag="私信",
+            platform=pid,
+        )
+        draft = pers["text"] if _is_generic_boilerplate(raw_draft) else raw_draft
         items.append({
             "uid": f"dm:{pid}:{r['thread_id']}:{r['message_id']}",
             "kind": "dm",
@@ -1492,6 +1636,7 @@ def build_ops_hub(conn: sqlite3.Connection, cfg: dict[str, Any] | None = None) -
             "authorName": str(r["sender_name"] or "私信用户"),
             "authorHandle": str(r["sender_handle"] or ""),
             "authorBio": str(r["sender_bio"] or ""),
+            "bioTag": _extract_bio_tag(str(r["sender_bio"] or "")),
             "ipLabel": "",
             "sourceTitle": str(r["context_summary"] or "私信对话"),
             "text": str(r["text"] or ""),
@@ -1502,6 +1647,7 @@ def build_ops_hub(conn: sqlite3.Connection, cfg: dict[str, Any] | None = None) -
             "tierReason": str(r["priority_reason"] or "直接私信"),
             "priorityScore": (100 if tier == "S" else (85 if tier == "A" else (65 if needs else 20))) + 10,
             "intentTag": "私信",
+            "replyHint": pers["hint"],
             "status": status,
             "draftReply": draft,
             "templateKey": str(r["template_key"] or "dm_guide"),
@@ -1553,7 +1699,16 @@ def build_ops_hub(conn: sqlite3.Connection, cfg: dict[str, Any] | None = None) -
                 s_boss_cnt += 1
             elif tier == "A":
                 a_boss_cnt += 1
-        draft = str(r.get("draft_reply") or "")
+        raw_draft = str(r.get("draft_reply") or "")
+        pers = build_personalized_reply(
+            author_name=str(r.get("author_name") or ""),
+            author_bio=author_bio,
+            text=str(r.get("text") or ""),
+            kind="comment",
+            intent_tag=str(r.get("intent_tag") or ""),
+            platform=pid,
+        )
+        draft = pers["text"] if _is_generic_boilerplate(raw_draft) else raw_draft
         items.append({
             "uid": f"comment:{pid}:{r['work_id']}:{r['comment_id']}",
             "kind": "comment",
@@ -1564,6 +1719,7 @@ def build_ops_hub(conn: sqlite3.Connection, cfg: dict[str, Any] | None = None) -
             "authorName": str(r.get("author_name") or "用户"),
             "authorHandle": "",
             "authorBio": author_bio,
+            "bioTag": _extract_bio_tag(author_bio),
             "ipLabel": ip_label,
             "sourceTitle": str(r.get("work_title") or r["work_id"] or ""),
             "text": str(r.get("text") or ""),
@@ -1574,6 +1730,7 @@ def build_ops_hub(conn: sqlite3.Connection, cfg: dict[str, Any] | None = None) -
             "tierReason": tinfo["reason"],
             "priorityScore": max(int(tinfo["bossScore"]), int(r.get("intent_score") or 0)),
             "intentTag": str(r.get("intent_tag") or "泛互动"),
+            "replyHint": pers["hint"],
             "status": status,
             "draftReply": draft,
             "templateKey": str(r.get("template_key") or "dm_guide"),

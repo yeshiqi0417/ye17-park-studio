@@ -75,6 +75,13 @@ def test_multi_platform_ops_hub_triage_and_actions(tmp_path: Path, monkeypatch) 
     assert by_plat["x"]["needsReplyCount"] == 1 and by_plat["x"]["needsReplyDms"] == 1
     assert by_plat["channels"]["needsReplyCount"] == 1
 
+    # 验证系统生成的建议回复自动结合对方姓名与背景（含英文自动适配）
+    by_author = {it["authorName"]: it for it in hub["items"]}
+    assert "张总" in by_author["张总"]["draftReply"] and "外贸工厂创始人" in by_author["张总"]["draftReply"]
+    assert by_author["张总"]["bioTag"] == "外贸工厂创始人"
+    assert by_author["张总"]["replyHint"]
+    assert "Alex" in by_author["Alex"]["draftReply"] and "SaaS Founder" in by_author["Alex"]["draftReply"]
+
     # 标记小红书私信已回复 → 待回复数立刻减 1
     rm = client.post("/api/ops/item/mark-replied", json={
         "kind": "dm",

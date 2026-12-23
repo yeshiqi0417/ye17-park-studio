@@ -1390,189 +1390,129 @@
     return tpl.text_default || '';
   }
 
-  // ==================== 7. 运营 · 4 平台极简聚合收件箱 & 单平台视图（#ops / #ops/:platform） ====================
+  // ==================== 7. 运营 · 极简高密度 4 平台聚合收件箱（#ops / #ops/:platform） ====================
   let opsExpandAll = false;
-  let opsKindFilter = 'all';   // all | dm | comment
-  let opsDoneFilter = 'open';  // open | replied | all
+  let opsOnlyDm = false;
 
   function fmtRelTs(ts) {
     if (!ts) return '';
     const ms = ts > 1e12 ? ts : ts * 1000;
     const diff = Math.max(0, Math.floor((Date.now() - ms) / 1000));
     if (diff < 60) return '刚刚';
-    if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
-    if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
-    return `${Math.floor(diff / 86400)} 天前`;
+    if (diff < 3600) return `${Math.floor(diff / 60)}分钟前`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}小时前`;
+    return `${Math.floor(diff / 86400)}天前`;
+  }
+
+  function autoFitTa(ta) {
+    if (!ta) return;
+    ta.style.height = 'auto';
+    ta.style.height = `${Math.max(22, ta.scrollHeight)}px`;
   }
 
   PS.pages.ops = function (subPlat = '') {
     const platKey = ['xhs', 'douyin', 'channels', 'x'].includes(subPlat) ? subPlat : '';
     const hub = PS.S.opsHub || {
       platforms: [
-        { id: 'xhs', name: '小红书', loginState: 'unconnected', needsReplyCount: 0, needsReplyDms: 0, needsReplyComments: 0, totalAll: 0, totalDms: 0, totalComments: 0 },
-        { id: 'douyin', name: '抖音', loginState: 'unconnected', needsReplyCount: 0, needsReplyDms: 0, needsReplyComments: 0, totalAll: 0, totalDms: 0, totalComments: 0 },
-        { id: 'channels', name: '视频号', loginState: 'unconnected', needsReplyCount: 0, needsReplyDms: 0, needsReplyComments: 0, totalAll: 0, totalDms: 0, totalComments: 0 },
-        { id: 'x', name: 'X', loginState: 'unconnected', needsReplyCount: 0, needsReplyDms: 0, needsReplyComments: 0, totalAll: 0, totalDms: 0, totalComments: 0 },
+        { id: 'xhs', name: '小红书', loginState: 'unconnected', needsReplyCount: 0, needsReplyDms: 0, needsReplyComments: 0, totalAll: 0 },
+        { id: 'douyin', name: '抖音', loginState: 'unconnected', needsReplyCount: 0, needsReplyDms: 0, needsReplyComments: 0, totalAll: 0 },
+        { id: 'channels', name: '视频号', loginState: 'unconnected', needsReplyCount: 0, needsReplyDms: 0, needsReplyComments: 0, totalAll: 0 },
+        { id: 'x', name: 'X', loginState: 'unconnected', needsReplyCount: 0, needsReplyDms: 0, needsReplyComments: 0, totalAll: 0 },
       ],
-      summary: { needsReplyTotal: 0, needsReplyDms: 0, needsReplyComments: 0, totalAll: 0, totalDms: 0, totalComments: 0, sBossCount: 0, aBossCount: 0, repliedCount: 0, headline: '', lastSyncAt: '' },
+      summary: { needsReplyTotal: 0, needsReplyDms: 0, needsReplyComments: 0, totalAll: 0, totalDms: 0, totalComments: 0 },
       items: [],
-      templates: [],
     };
-    const ov = PS.S.opsOverview || { funnel: {}, bossSummary: {}, intelligence: {}, workEfficiency: [], templateStats: [], leads: [], templates: [], lastSyncAt: '' };
-    const templates = hub.templates?.length ? hub.templates : (ov.templates || []);
     const allItems = Array.isArray(hub.items) ? hub.items : [];
     const scopedItems = platKey ? allItems.filter(it => it.platform === platKey) : allItems;
     const curPlat = platKey ? (hub.platforms || []).find(p => p.id === platKey) : null;
 
     const needsCount = scopedItems.filter(it => it.needsReply).length;
     const totalCount = scopedItems.length;
-    const dmCount = scopedItems.filter(it => it.kind === 'dm' && (opsExpandAll ? true : it.needsReply)).length;
-    const cmCount = scopedItems.filter(it => it.kind === 'comment' && (opsExpandAll ? true : it.needsReply)).length;
+    const dmOpenCount = scopedItems.filter(it => it.kind === 'dm' && (opsExpandAll || it.needsReply)).length;
 
     const visibleItems = scopedItems.filter(it => {
-      if (!opsExpandAll) {
-        if (!it.needsReply) return false;
-      } else {
-        if (opsDoneFilter === 'open' && (it.repliedText || ['replied', 'converted', 'ignored'].includes(it.status))) return false;
-        if (opsDoneFilter === 'replied' && !it.repliedText && it.status !== 'replied' && it.status !== 'converted') return false;
-      }
-      if (opsKindFilter !== 'all' && it.kind !== opsKindFilter) return false;
+      if (!opsExpandAll && !it.needsReply) return false;
+      if (opsOnlyDm && it.kind !== 'dm') return false;
       return true;
     });
 
-    const tierBadge = it => {
-      if (it.tier === 'S') return `<span class="pill tier-s" title="${PS.esc(it.tierReason || '')}">S 真老板</span>`;
-      if (it.tier === 'A') return `<span class="pill tier-a" title="${PS.esc(it.tierReason || '')}">A 高价值</span>`;
-      if (it.tier === 'B') return `<span class="pill tier-b" title="${PS.esc(it.tierReason || '')}">B 同行/中间人</span>`;
-      return '';
-    };
-
-    const loginMeta = st => {
-      if (st === 'ok') return { dot: 'live', text: '已登录' };
-      if (st === 'warn') return { dot: 'warn', text: '需扫码' };
-      return { dot: '', text: '未检查' };
-    };
-
     const activeRoute = platKey ? `ops-${platKey}` : 'ops';
     const crumbs = platKey
-      ? [['运营总览', '#ops'], [curPlat?.name || platKey, `#ops/${platKey}`]]
-      : [['运营', '#ops'], ['4 平台聚合收件箱', '#ops']];
+      ? [['总览', '#ops'], [curPlat?.name || platKey, `#ops/${platKey}`]]
+      : [['运营', '#ops']];
 
-    const headerHtml = platKey ? `
-      <div class="ops-head">
-        <div>
-          <a href="#ops" class="ops-back">← 返回 4 平台聚合总览</a>
-          <div class="row" style="gap:10px;align-items:center;margin-top:4px">
-            ${PS.plogo(platKey, 26)}
-            <h1 class="m0" style="font-size:22px">${PS.esc(curPlat?.name || platKey)} · 评论与私信</h1>
-            <span class="ops-status-chip ${loginMeta(curPlat?.loginState).dot}"><i></i>${loginMeta(curPlat?.loginState).text}</span>
-          </div>
-          <p class="sub m0" style="margin-top:4px">
-            ${needsCount ? `当前 <b>${needsCount}</b> 条必须回复（私信 ${curPlat?.needsReplyDms || 0} · 评论 ${curPlat?.needsReplyComments || 0}），共收录 ${totalCount} 条互动。` : `必须回复队列已清空 ✓（共收录 ${totalCount} 条互动）`}
-          </p>
+    const topStripHtml = platKey ? `
+      <div class="ops-strip">
+        <a href="#ops" class="ops-pill-link">← 总览</a>
+        <div class="row" style="gap:7px;align-items:center">
+          ${PS.plogo(platKey, 20)}
+          <b style="font-size:15px">${PS.esc(curPlat?.name || platKey)}</b>
+          <span class="ops-dot ${curPlat?.loginState === 'ok' ? 'live' : (curPlat?.loginState === 'warn' ? 'warn' : '')}" title="${PS.esc(curPlat?.loginDetail || '')}"></span>
         </div>
-        <div class="row" style="gap:8px;flex-wrap:wrap">
-          <button class="btn s" data-open-plat="${PS.esc(platKey)}" data-open-kind="comment">打开评论页 ↗</button>
-          <button class="btn s" data-open-plat="${PS.esc(platKey)}" data-open-kind="dm">打开私信页 ↗</button>
-          ${platKey === 'douyin' ? `<a class="btn s" href="#ops-avatar">AI 分身</a>` : ''}
-          <button class="btn primary s" id="btnSyncOpsOne" data-sync-plat="${PS.esc(platKey)}">${PS.icon('refresh', 'sm')}同步${PS.esc(curPlat?.name || '')}</button>
-        </div>
+        <span class="grow"></span>
+        <button type="button" class="btn ghost s" data-open-plat="${PS.esc(platKey)}" data-open-kind="comment">评论页 ↗</button>
+        <button type="button" class="btn ghost s" data-open-plat="${PS.esc(platKey)}" data-open-kind="dm">私信页 ↗</button>
+        <button type="button" class="btn primary s" id="btnSyncOpsOne">同步</button>
       </div>
     ` : `
-      <div class="ops-head">
-        <div>
-          <h1 class="m0" style="font-size:22px">运营总览 · 4 平台聚合收件箱</h1>
-          <p class="sub m0" style="margin-top:4px">${PS.esc(hub.summary?.headline || '默认只显示明确需要你回复的私信与评论，有空时一键展开全部。')}</p>
+      <div class="ops-strip">
+        <div class="ops-plat-row">
+          ${(hub.platforms || []).map(p => `
+            <a class="ops-plat-pill ${p.needsReplyCount ? 'has-need' : ''}" href="#ops/${PS.esc(p.id)}" title="${PS.esc(p.loginDetail || '')}">
+              <span class="ops-dot ${p.loginState === 'ok' ? 'live' : (p.loginState === 'warn' ? 'warn' : '')}"></span>
+              ${PS.plogo(p.id, 16)}
+              <span class="ops-pn">${PS.esc(p.name)}</span>
+              <b class="ops-pc">${p.needsReplyCount}</b>
+            </a>
+          `).join('')}
         </div>
-        <div class="row" style="gap:8px;flex-wrap:wrap">
-          <a class="btn s" href="#clients">客户线索 ${(PS.S.clients || []).length ? `(${PS.S.clients.length})` : ''}</a>
-          <a class="btn s" href="#ops-avatar">抖音 AI 分身</a>
-          <button class="btn primary s" id="btnSyncOpsAll">${PS.icon('refresh', 'sm')}一键同步 4 平台</button>
-        </div>
+        <button type="button" class="btn primary s" id="btnSyncOpsAll" style="flex-shrink:0">同步 4 平台</button>
       </div>
-
-      <section class="ops-plat-grid" aria-label="4 平台入口">
-        ${(hub.platforms || []).map(p => {
-          const lm = loginMeta(p.loginState);
-          return `<a class="ops-plat-card ${p.needsReplyCount ? 'has-need' : ''}" href="#ops/${PS.esc(p.id)}">
-            <div class="ops-plat-top">
-              ${PS.plogo(p.id, 20)}
-              <b>${PS.esc(p.name)}</b>
-              <span class="grow"></span>
-              <span class="ops-status-chip ${lm.dot}"><i></i>${lm.text}</span>
-            </div>
-            <div class="ops-plat-num">
-              <b>${p.needsReplyCount}</b>
-              <span>条待回复</span>
-            </div>
-            <div class="ops-plat-meta">
-              <span>私信 ${p.needsReplyDms} · 评论 ${p.needsReplyComments}</span>
-              <span class="ops-plat-enter">进入 ›</span>
-            </div>
-          </a>`;
-        }).join('')}
-      </section>
     `;
 
     const listHtml = !visibleItems.length ? `
       <div class="ops-empty">
-        <b>${opsExpandAll ? '当前筛选下没有留言或私信' : (totalCount ? '需要你回复的消息都处理完了 ✓' : '还没有同步到评论和私信')}</b>
-        <p class="sub m0">
-          ${!totalCount
-            ? `点右上角「${platKey ? `同步${curPlat?.name || ''}` : '一键同步 4 平台'}」，通过本机专用 Chrome 只读拉取评论与私信（绝不自动群发回复）。`
-            : (!opsExpandAll
-              ? `其余 ${totalCount} 条普通互动已自动折叠，如果你有空，可以点上方「展开全部留言与私信」慢慢翻看和回复。`
-              : '切换筛选条件或点击同步拉取最新互动。')}
-        </p>
+        <b>${!totalCount ? '还没有同步到评论和私信' : (opsOnlyDm ? '当前没有待回复的私信' : '需要回复的都清空了 ✓')}</b>
+        <p class="sub m0">${!totalCount ? '点右上角「同步」只读拉取最新评论与私信。' : (!opsExpandAll ? `其余 ${totalCount} 条普通互动已收起，有空可以展开看看。` : '暂无更多内容。')}</p>
         <div class="row" style="gap:8px;justify-content:center;margin-top:8px">
-          ${(!opsExpandAll && totalCount > 0) ? `<button type="button" class="btn s" id="btnEmptyExpand">展开全部 ${totalCount} 条留言与私信</button>` : ''}
-          ${!totalCount ? `<button type="button" class="btn primary s" id="btnEmptySync">${platKey ? `立即同步${curPlat?.name || ''}` : '立即同步 4 平台'}</button>` : ''}
+          ${(!opsExpandAll && totalCount > 0) ? `<button type="button" class="btn s" id="btnEmptyExpand">展开全部 (${totalCount})</button>` : ''}
+          ${!totalCount ? `<button type="button" class="btn primary s" id="btnEmptySync">立即同步</button>` : ''}
         </div>
       </div>
     ` : `
-      <div class="ops-list">
-        ${visibleItems.slice(0, opsExpandAll ? 120 : 50).map((it, idx) => {
-          const safeInfo = it.compliance || checkDraftSafe(it.draftReply);
-          const curKey = it.templateKey || 'dm_guide';
+      <div class="ops-feed">
+        ${visibleItems.slice(0, opsExpandAll ? 120 : 60).map((it, idx) => {
           const isDm = it.kind === 'dm';
           const isDone = !!(it.repliedText || ['replied', 'converted'].includes(it.status));
-          return `<article class="ops-item ${it.needsReply ? 'urgent' : ''} ${isDone ? 'done' : ''}" data-ops-idx="${idx}">
-            <div class="ops-item-top">
-              ${!platKey ? `<a class="ops-plat-tag" href="#ops/${PS.esc(it.platform)}" title="进入 ${PS.esc(it.platformName)}">${PS.plogo(it.platform, 15)}<span>${PS.esc(it.platformName)}</span></a>` : ''}
-              <span class="ops-kind-pill ${isDm ? 'dm' : 'cm'}">${isDm ? '私信 DM' : '评论'}</span>
-              <b class="ops-author">@${PS.esc(it.authorName)}</b>
-              ${tierBadge(it)}
-              ${it.intentTag && it.intentTag !== '泛互动' && it.intentTag !== '私信' ? `<span class="pill" style="font-size:11px;padding:1px 7px">${PS.esc(it.intentTag)}</span>` : ''}
-              ${it.sourceTitle ? `<span class="sub clip1" style="font-size:11.5px;max-width:220px" title="${PS.esc(it.sourceTitle)}">· ${PS.esc(it.sourceTitle)}</span>` : ''}
-              ${it.ts ? `<span class="sub" style="font-size:11px">${PS.esc(fmtRelTs(it.ts))}</span>` : ''}
-              <span class="grow"></span>
-              ${it.clientId ? `<a href="#business/${Number(it.clientId)}" class="btn ghost s" style="height:24px;font-size:11.5px">已入客户 ›</a>` : `<button type="button" class="btn ghost s" data-hub-client="${idx}" style="height:24px;font-size:11.5px">+ 线索</button>`}
-              ${!isDone && it.status !== 'ignored' ? `<button type="button" class="btn ghost s" data-hub-ignore="${idx}" style="height:24px;font-size:11.5px;opacity:.65">忽略</button>` : ''}
-              ${isDone ? `<span class="pill good" style="font-size:11px">✓ 已回复</span>` : ''}
+          const safeInfo = it.compliance || checkDraftSafe(it.draftReply);
+          const bioLine = it.bioTag || '';
+          const tipSource = it.sourceTitle ? `来源：${it.sourceTitle}` : '';
+          return `<article class="ops-row ${isDone ? 'done' : ''}" data-ops-idx="${idx}">
+            <div class="ops-row-head">
+              <div class="ops-who">
+                ${!platKey ? `<a class="ops-mini-plat" href="#ops/${PS.esc(it.platform)}" title="${PS.esc(it.platformName)}">${PS.plogo(it.platform, 15)}</a>` : ''}
+                <b class="ops-name">${PS.esc(it.authorName)}</b>
+                ${isDm ? '<span class="ops-dm-tag">私信</span>' : ''}
+                ${bioLine ? `<span class="ops-bg" title="${PS.esc(it.authorBio || bioLine)}">${PS.esc(bioLine)}</span>` : ''}
+                ${it.ts ? `<span class="ops-time" title="${PS.esc(tipSource)}">${PS.esc(fmtRelTs(it.ts))}</span>` : (tipSource ? `<span class="ops-time clip1" style="max-width:180px" title="${PS.esc(tipSource)}">${PS.esc(it.sourceTitle)}</span>` : '')}
+              </div>
+              <div class="ops-acts">
+                ${isDone ? '<span class="ops-done-tag">✓ 已回</span>' : `
+                  <button type="button" class="ops-go-btn" data-hub-copy-open="${idx}" title="复制建议回复并在专用 Chrome 打开该平台">去回复 ↗</button>
+                  <button type="button" class="ops-icon-btn ok" data-hub-mark="${idx}" title="标记已回复">✓</button>
+                  <button type="button" class="ops-icon-btn ghost-act" data-hub-client="${idx}" title="记为客户线索">+线索</button>
+                  <button type="button" class="ops-icon-btn ghost-act" data-hub-ignore="${idx}" title="忽略">×</button>
+                `}
+              </div>
             </div>
 
-            ${it.authorBio ? `<div class="ops-bio"><b>主页简介：</b>${PS.esc(it.authorBio)}</div>` : ''}
-            <div class="ops-msg">${PS.esc(it.text)}</div>
+            <div class="ops-said" title="${PS.esc(tipSource)}">${PS.esc(it.text)}</div>
 
-            ${it.repliedText ? `<div class="ops-replied">↳ 已回：${PS.esc(it.repliedText)}</div>` : `
-              <div class="ops-composer">
-                <div class="ops-composer-box">
-                  <div class="row" style="gap:4px;margin-bottom:4px;align-items:center">
-                    ${templates.map(t => {
-                      const on = curKey === t.key;
-                      const ch = t.short || t.label.slice(0, 1);
-                      return `<button type="button" class="ops-tone-chip ${on ? 'on' : ''}" data-hub-chip="${idx}" data-tpl-key="${PS.esc(t.key)}" title="${PS.esc(t.label)}">${PS.esc(ch)}</button>`;
-                    }).join('')}
-                    <span class="sub" data-hub-safe="${idx}" style="font-size:11px;margin-left:6px;color:var(--warn)" ${safeInfo.safe ? 'hidden' : ''}>
-                      ${safeInfo.safe ? '' : `⚠ ${PS.esc((safeInfo.warnings || []).join('；'))}`}
-                    </span>
-                  </div>
-                  <textarea rows="2" data-hub-draft="${idx}" data-active-tpl="${PS.esc(curKey)}" placeholder="输入给对方的回复草稿…">${PS.esc(it.draftReply)}</textarea>
-                </div>
-                <div class="ops-composer-acts">
-                  <button type="button" class="btn primary s" data-hub-copy-open="${idx}" title="复制合规回复并在专用 Chrome 打开该平台对应页面">复制并去回 ↗</button>
-                  <button type="button" class="btn s" data-hub-mark="${idx}" title="回复完成后点此移出待办">✓ 已回</button>
-                </div>
+            ${it.repliedText ? `<div class="ops-reply-done">↳ ${PS.esc(it.repliedText)}</div>` : `
+              <div class="ops-suggest">
+                <span class="ops-suggest-lbl" title="${PS.esc(it.replyHint || '建议回复')}">建议${it.replyHint ? ` · ${PS.esc(it.replyHint.split('+')[0].trim())}` : ''}</span>
+                <textarea rows="1" class="ops-suggest-input" data-hub-draft="${idx}" placeholder="输入回复…">${PS.esc(it.draftReply)}</textarea>
+                <span class="ops-warn-txt" data-hub-safe="${idx}" ${safeInfo.safe ? 'hidden' : ''}>${safeInfo.safe ? '' : `⚠ ${PS.esc((safeInfo.warnings || []).join('；'))}`}</span>
               </div>
             `}
           </article>`;
@@ -1580,63 +1520,20 @@
       </div>
     `;
 
-    const works = ov.workEfficiency || [];
-    const advancedDrawer = (!platKey || platKey === 'douyin') && (works.length || ov.funnel?.scannedComments) ? `
-      <details class="card ops-adv">
-        <summary class="row" style="cursor:pointer;gap:8px;list-style:none">
-          <b style="font-size:13.5px">展开：作品转化漏斗与抖音高阶数据</b>
-          <span class="sub" style="font-size:12px">已扫 ${ov.funnel?.scannedComments || 0} 评 · S/A 决策人 ${ov.bossSummary?.totalBosses || 0} 位 · 实收 ¥${((ov.funnel?.receivedCents || 0) / 100).toLocaleString('zh-CN', { maximumFractionDigits: 2 })}</span>
-          <span class="grow"></span>
-          <span class="sub" style="font-size:12px">点击展开 ▾</span>
-        </summary>
-        <div class="stack" style="margin-top:14px">
-          <div class="kpi-row" style="grid-template-columns:repeat(4,minmax(0,1fr))">
-            <div class="kpi-card"><div class="kpi-lab">L1 抖音播放</div><div class="kpi-val">${ov.funnel?.totalViews ? PS.kfmt(ov.funnel.totalViews) : '–'}</div></div>
-            <div class="kpi-card"><div class="kpi-lab">L2 意向评论</div><div class="kpi-val" style="color:var(--hot)">${ov.funnel?.highIntent || 0}</div></div>
-            <div class="kpi-card"><div class="kpi-lab">L3 回评率</div><div class="kpi-val" style="color:var(--accent)">${ov.funnel?.replyRatePct || 0}%</div></div>
-            <div class="kpi-card"><div class="kpi-lab">L4 客户与实收</div><div class="kpi-val" style="color:var(--good)">${ov.funnel?.totalClients || 0} · ¥${((ov.funnel?.receivedCents || 0) / 100).toLocaleString('zh-CN', { maximumFractionDigits: 0 })}</div></div>
-          </div>
-          ${works.length ? `<div class="tbl-wrap"><table class="tbl">
-            <thead><tr><th>作品</th><th class="n">播放</th><th class="n">已扫评论</th><th class="n">高意向</th><th class="n">已回复</th><th class="n">入库</th><th>判定</th></tr></thead>
-            <tbody>${works.slice(0, 8).map(w => `<tr>
-              <td class="clip1" style="max-width:260px" title="${PS.esc(w.title)}"><b>${PS.esc(w.title)}</b></td>
-              <td class="n mono">${w.views ? PS.kfmt(w.views) : '–'}</td>
-              <td class="n mono">${w.scannedComments}</td>
-              <td class="n mono">${w.highIntent}</td>
-              <td class="n mono">${w.replied}</td>
-              <td class="n mono">${w.converted}</td>
-              <td><span class="pill ${w.verdictCls}">${PS.esc(w.verdictLabel)}</span></td>
-            </tr>`).join('')}</tbody>
-          </table></div>` : ''}
-        </div>
-      </details>
-    ` : '';
-
     const main = PS.shell(activeRoute, crumbs, `
-      <div class="stack" style="gap:16px">
-        ${headerHtml}
+      <div class="ops-wrap">
+        ${topStripHtml}
 
-        <section class="card stack" style="gap:12px">
-          <div class="ops-bar">
-            <div class="row" style="gap:8px;align-items:center;flex-wrap:wrap">
-              <b style="font-size:15px">${opsExpandAll ? `全部留言与私信 (${visibleItems.length}/${totalCount})` : `需要我回复 (${needsCount})`}</b>
-              ${!opsExpandAll ? `<span class="sub" style="font-size:12px">只展示高意向评论与明确待回私信</span>` : ''}
+        <section class="ops-sheet">
+          <div class="ops-sheet-bar">
+            <div class="row" style="gap:8px;align-items:baseline">
+              <b style="font-size:15px">${opsExpandAll ? `全部留言与私信` : `需要回复`}</b>
+              <span class="sub mono" style="font-size:12.5px">${opsExpandAll ? `${visibleItems.length} / ${totalCount}` : needsCount}</span>
             </div>
-            <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
-              <div class="seg">
-                <button type="button" class="${opsKindFilter === 'all' ? 'on' : ''}" data-hk="all">全部 (${dmCount + cmCount})</button>
-                <button type="button" class="${opsKindFilter === 'dm' ? 'on' : ''}" data-hk="dm">私信 (${dmCount})</button>
-                <button type="button" class="${opsKindFilter === 'comment' ? 'on' : ''}" data-hk="comment">评论 (${cmCount})</button>
-              </div>
-              ${opsExpandAll ? `
-                <div class="seg">
-                  <button type="button" class="${opsDoneFilter === 'open' ? 'on' : ''}" data-hd="open">未回复</button>
-                  <button type="button" class="${opsDoneFilter === 'replied' ? 'on' : ''}" data-hd="replied">已回复</button>
-                  <button type="button" class="${opsDoneFilter === 'all' ? 'on' : ''}" data-hd="all">含忽略</button>
-                </div>
-              ` : ''}
-              <button type="button" class="btn ${opsExpandAll ? 'primary' : ''} s" id="btnToggleExpandAll">
-                ${opsExpandAll ? '收起 · 只看需要回复' : `展开全部留言与私信 (${totalCount})`}
+            <div class="row" style="gap:6px;align-items:center">
+              ${dmOpenCount > 0 || opsOnlyDm ? `<button type="button" class="ops-toggle ${opsOnlyDm ? 'on' : ''}" id="btnOnlyDm">只看私信${dmOpenCount ? ` (${dmOpenCount})` : ''}</button>` : ''}
+              <button type="button" class="ops-toggle ${opsExpandAll ? 'on' : ''}" id="btnToggleExpandAll">
+                ${opsExpandAll ? '只看需要回复' : `展开全部 (${totalCount})`}
               </button>
             </div>
           </div>
@@ -1644,13 +1541,32 @@
           ${listHtml}
         </section>
 
-        ${advancedDrawer}
+        <div class="ops-foot-links">
+          <a href="#ops-avatar">抖音 AI 分身</a>
+          <span>·</span>
+          <a href="#clients">客户线索 ${(PS.S.clients || []).length ? `(${PS.S.clients.length})` : ''}</a>
+          <span>·</span>
+          <a href="#settings">平台登录管理</a>
+        </div>
       </div>
     `, 'mid');
 
+    main.querySelectorAll('.ops-suggest-input').forEach(ta => {
+      autoFitTa(ta);
+      ta.oninput = () => {
+        autoFitTa(ta);
+        const idx = +ta.dataset.hubDraft;
+        const tip = main.querySelector(`[data-hub-safe="${idx}"]`);
+        if (!tip) return;
+        const chk = checkDraftSafe(ta.value);
+        tip.hidden = chk.safe;
+        tip.textContent = chk.safe ? '' : `⚠ ${chk.warns.join('；')}`;
+      };
+    });
+
     const triggerSync = async (targetPlat, btn) => {
-      const oldTxt = btn ? btn.innerHTML : '';
-      if (btn) { btn.disabled = true; btn.textContent = targetPlat === 'all' ? '正在同步 4 平台…' : '正在同步…'; }
+      const oldTxt = btn ? btn.textContent : '';
+      if (btn) { btn.disabled = true; btn.textContent = '同步中…'; }
       try {
         const res = await PS.api('POST', '/api/ops/sync', { platform: targetPlat });
         if (res.hub) PS.S.opsHub = res.hub;
@@ -1658,13 +1574,13 @@
         PS.save();
         if (targetPlat === 'all') {
           const sum = (res.results || []).reduce((a, r) => ({ c: a.c + (r.commentsScanned || 0), d: a.d + (r.dmsScanned || 0), w: a.w + (r.authExpired ? 1 : 0) }), { c: 0, d: 0, w: 0 });
-          PS.toast(`4 平台同步完成：评论 ${sum.c} 条 · 私信 ${sum.d} 条${sum.w ? `（${sum.w} 个平台需重新扫码）` : ''} ✓`, sum.w ? 'warn' : 'good');
+          PS.toast(`已同步：评论 ${sum.c} 条 · 私信 ${sum.d} 条${sum.w ? `（${sum.w} 个平台需重新扫码）` : ''} ✓`, sum.w ? 'warn' : 'good');
         } else {
-          PS.toast(res.authExpired ? `${curPlat?.name || targetPlat}登录已过期，请先去「系统」扫码` : `已同步评论 ${res.commentsScanned || 0} 条 · 私信 ${res.dmsScanned || 0} 条 ✓`, res.authExpired ? 'warn' : 'good');
+          PS.toast(res.authExpired ? `${curPlat?.name || targetPlat}登录已过期，请去「系统」扫码` : `已同步评论 ${res.commentsScanned || 0} 条 · 私信 ${res.dmsScanned || 0} 条 ✓`, res.authExpired ? 'warn' : 'good');
         }
         PS.pages.ops(platKey);
       } catch (err) {
-        if (btn) { btn.disabled = false; btn.innerHTML = oldTxt; }
+        if (btn) { btn.disabled = false; btn.textContent = oldTxt; }
         PS.toast(err.message || '同步失败，请检查专用 Chrome 登录态', 'warn');
       }
     };
@@ -1674,39 +1590,14 @@
     main.querySelector('#btnEmptySync')?.addEventListener('click', e => triggerSync(platKey || 'all', e.currentTarget));
     main.querySelector('#btnToggleExpandAll')?.addEventListener('click', () => { opsExpandAll = !opsExpandAll; PS.pages.ops(platKey); });
     main.querySelector('#btnEmptyExpand')?.addEventListener('click', () => { opsExpandAll = true; PS.pages.ops(platKey); });
-    main.querySelectorAll('[data-hk]').forEach(b => b.onclick = () => { opsKindFilter = b.dataset.hk; PS.pages.ops(platKey); });
-    main.querySelectorAll('[data-hd]').forEach(b => b.onclick = () => { opsDoneFilter = b.dataset.hd; PS.pages.ops(platKey); });
+    main.querySelector('#btnOnlyDm')?.addEventListener('click', () => { opsOnlyDm = !opsOnlyDm; PS.pages.ops(platKey); });
 
     main.querySelectorAll('[data-open-plat]').forEach(b => b.onclick = async () => {
       const p = b.dataset.openPlat, k = b.dataset.openKind;
       try {
         await PS.api('POST', '/api/ops/open-page', { platform: p, kind: k });
         PS.toast(`已在专用 Chrome 打开 ${curPlat?.name || p}${k === 'dm' ? '私信' : '评论'}页 ✓`, 'good');
-      } catch (err) {
-        PS.toast(err.message || '打开页面失败', 'warn');
-      }
-    });
-
-    main.querySelectorAll('[data-hub-chip]').forEach(btn => btn.onclick = () => {
-      const idx = +btn.dataset.hubChip;
-      const key = btn.dataset.tplKey;
-      const it = visibleItems[idx];
-      const tpl = templates.find(t => t.key === key);
-      const ta = main.querySelector(`[data-hub-draft="${idx}"]`);
-      if (!tpl || !ta) return;
-      ta.value = pickDraftForLead(it, tpl);
-      ta.dataset.activeTpl = key;
-      main.querySelectorAll(`[data-hub-chip="${idx}"]`).forEach(c => c.classList.toggle('on', c.dataset.tplKey === key));
-      ta.dispatchEvent(new Event('input'));
-    });
-
-    main.querySelectorAll('[data-hub-draft]').forEach(ta => ta.oninput = () => {
-      const idx = +ta.dataset.hubDraft;
-      const tip = main.querySelector(`[data-hub-safe="${idx}"]`);
-      if (!tip) return;
-      const chk = checkDraftSafe(ta.value);
-      tip.hidden = chk.safe;
-      tip.textContent = chk.safe ? '' : `⚠ ${chk.warns.join('；')}`;
+      } catch (err) { PS.toast(err.message || '打开失败', 'warn'); }
     });
 
     main.querySelectorAll('[data-hub-copy-open]').forEach(b => b.onclick = async () => {
@@ -1721,9 +1612,9 @@
       }
       try {
         await PS.api('POST', '/api/ops/open-page', { platform: it.platform, kind: it.kind, url: it.openUrl });
-        PS.toast(`已复制草稿并在专用 Chrome 打开 ${it.platformName}${it.kind === 'dm' ? '私信' : '评论'}页 ✓`, 'good');
+        PS.toast(`已复制回复并打开 ${it.platformName} ✓`, 'good');
       } catch (err) {
-        PS.toast(`草稿已复制（${err.message || '请手动切换到对应平台粘贴'}）`, 'warn');
+        PS.toast(`回复已复制（${err.message || '请切换到对应平台粘贴'}）`, 'warn');
       }
     });
 
@@ -1731,22 +1622,22 @@
       const idx = +b.dataset.hubMark;
       const it = visibleItems[idx];
       const ta = main.querySelector(`[data-hub-draft="${idx}"]`);
-      const text = (ta?.value || it.draftReply || '已人工回复').trim();
+      const text = (ta?.value || it.draftReply || '已回复').trim();
       const chk = checkDraftSafe(text);
       if (!chk.safe) return PS.toast(`合规拦截：${chk.warns.join('；')}`, 'warn');
-      b.disabled = true; b.textContent = '记录中…';
+      b.disabled = true;
       try {
         const res = await PS.api('POST', '/api/ops/item/mark-replied', {
           kind: it.kind, platform: it.platform, containerId: it.containerId, itemId: it.itemId,
-          text, templateKey: ta?.dataset?.activeTpl || 'custom',
+          text, templateKey: 'personalized',
         });
         if (res.hub) PS.S.opsHub = res.hub;
         if (res.overview) PS.S.opsOverview = res.overview;
         PS.save();
-        PS.toast(`已标记回复 @${it.authorName} ✓`, 'good');
+        PS.toast(`已标为回复 ${it.authorName} ✓`, 'good');
         PS.pages.ops(platKey);
       } catch (err) {
-        b.disabled = false; b.textContent = '✓ 已回';
+        b.disabled = false;
         PS.toast(err.message || '记录失败', 'warn');
       }
     });
@@ -1761,12 +1652,9 @@
         if (res.hub) PS.S.opsHub = res.hub;
         if (res.client && !res.alreadyExists) PS.S.clients.unshift(res.client);
         PS.save();
-        PS.toast(`已将 @${it.authorName} 记入客户线索 ✓`, 'good');
+        PS.toast(`已将 ${it.authorName} 记入客户线索 ✓`, 'good');
         PS.pages.ops(platKey);
-      } catch (err) {
-        b.disabled = false;
-        PS.toast(err.message || '转入客户失败', 'warn');
-      }
+      } catch (err) { b.disabled = false; PS.toast(err.message || '转入客户失败', 'warn'); }
     });
 
     main.querySelectorAll('[data-hub-ignore]').forEach(b => b.onclick = async () => {

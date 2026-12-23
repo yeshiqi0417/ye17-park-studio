@@ -282,8 +282,10 @@
     const nextHash = mode === 'ops' ? '#ops' : '#today';
     try { history.replaceState(null, '', nextPath + nextHash); } catch (_) { location.hash = nextHash; }
     PS.route();
-    const labels = { full: 'Full 完整模式', ops: 'OPS 纯运营模式', content: 'Content 纯内容模式' };
-    PS.toast(`已切换至 ${labels[mode]} ✓`, 'good');
+    const labels = PS.lang === 'en'
+      ? { full: 'Full Mode', ops: 'OPS Mode', content: 'Content Mode' }
+      : { full: '完整模式', ops: '运营模式', content: '内容模式' };
+    PS.toast(`已切换至${labels[mode]} ✓`, 'good');
   };
 
   function wsListForMode(mode) {
@@ -552,7 +554,7 @@
     });
   }
 
-  // 物理弹性滑块定位（不销毁顶栏 DOM，切 Tab 丝滑弹过去）
+  // 物理弹性滑块定位（基于真实几何坐标测量，徽章出现/字宽变化后零偏移残影）
   function moveThumb(bar, thumb, selector, instant = false) {
     if (!bar || !thumb) return;
     const target = bar.querySelector(selector);
@@ -560,10 +562,15 @@
       thumb.classList.remove('ready');
       return;
     }
+    const barRect = bar.getBoundingClientRect();
+    const tRect = target.getBoundingClientRect();
+    if (!tRect.width) return;
+    const left = Math.round(tRect.left - barRect.left - bar.clientLeft);
+    const width = Math.round(tRect.width);
     if (instant) thumb.classList.add('no-anim');
     else thumb.classList.remove('no-anim');
-    thumb.style.transform = `translateX(${target.offsetLeft}px)`;
-    thumb.style.width = `${target.offsetWidth}px`;
+    thumb.style.transform = `translateX(${left}px)`;
+    thumb.style.width = `${width}px`;
     thumb.classList.add('ready');
     if (instant) {
       void thumb.offsetWidth;
@@ -588,7 +595,11 @@
     chromeMode = mode;
     const wsList = wsListForMode(mode);
     const brandHref = mode === 'ops' ? '#ops' : '#today';
-    const modeTag = mode === 'ops' ? 'OPS' : (mode === 'content' ? 'Content' : '');
+    const isEn = PS.lang === 'en';
+    const modeTag = mode === 'ops' ? (isEn ? 'OPS' : '运营') : (mode === 'content' ? (isEn ? 'Content' : '内容') : '');
+    const modeLabels = isEn
+      ? { full: 'Full', content: 'Content', ops: 'OPS' }
+      : { full: '完整', content: '内容', ops: '运营' };
     document.getElementById('app').innerHTML = `
       <div class="app">
         <nav class="daily-nav">
@@ -621,10 +632,10 @@
             </nav>
 
             <div class="top-right">
-              <div class="mode-seg lg-island" role="group" aria-label="部署模式切换" title="切换 Full / Content Only / OPS Only 模式">
-                <button type="button" data-set-mode="full" class="${mode === 'full' ? 'on' : ''}">Full</button>
-                <button type="button" data-set-mode="content" class="${mode === 'content' ? 'on' : ''}">Content</button>
-                <button type="button" data-set-mode="ops" class="${mode === 'ops' ? 'on' : ''}">OPS</button>
+              <div class="mode-seg lg-island" role="group" aria-label="部署模式切换" title="${isEn ? 'Switch Full / Content / OPS mode' : '切换 完整 / 内容 / 运营 模式'}">
+                <button type="button" data-set-mode="full" class="${mode === 'full' ? 'on' : ''}">${modeLabels.full}</button>
+                <button type="button" data-set-mode="content" class="${mode === 'content' ? 'on' : ''}">${modeLabels.content}</button>
+                <button type="button" data-set-mode="ops" class="${mode === 'ops' ? 'on' : ''}">${modeLabels.ops}</button>
               </div>
               <a class="lg-btn lg-island ceo-pill-btn" id="ceoNavBtn" href="#ceo" title="CEO（Loop Designer）· Objective Function、Chain of Evals、三类资源调度与产出沉淀日志">
                 <span class="ceo-dot" aria-hidden="true"></span><span class="lbl">CEO</span>
@@ -680,11 +691,12 @@
       const onlineN = PS.activePlats().filter(p => PS.S.platformStatus[p]?.state === 'ok').length;
       const activeN = PS.activePlats().length;
       const curM = PS.getAppMode();
+      const enM = PS.lang === 'en';
       host.insertAdjacentHTML('beforeend', `<div class="lg-menu" role="menu">
-        <div class="rp-lbl">部署模式切换</div>
-        <button type="button" data-menu-mode="full">Full 完整模式 ${curM === 'full' ? '<span class="pill accent" style="margin-left:auto">当前</span>' : ''}</button>
-        <button type="button" data-menu-mode="content">Content 纯内容模式 ${curM === 'content' ? '<span class="pill accent" style="margin-left:auto">当前</span>' : ''}</button>
-        <button type="button" data-menu-mode="ops">OPS 纯运营模式 ${curM === 'ops' ? '<span class="pill accent" style="margin-left:auto">当前</span>' : ''}</button>
+        <div class="rp-lbl">${enM ? 'Workspace Mode' : '工作模式'}</div>
+        <button type="button" data-menu-mode="full">${enM ? 'Full Mode' : '完整模式'} ${curM === 'full' ? `<span class="pill accent" style="margin-left:auto">${enM ? 'Active' : '当前'}</span>` : ''}</button>
+        <button type="button" data-menu-mode="content">${enM ? 'Content Only' : '内容模式'} ${curM === 'content' ? `<span class="pill accent" style="margin-left:auto">${enM ? 'Active' : '当前'}</span>` : ''}</button>
+        <button type="button" data-menu-mode="ops">${enM ? 'OPS Only' : '运营模式'} ${curM === 'ops' ? `<span class="pill accent" style="margin-left:auto">${enM ? 'Active' : '当前'}</span>` : ''}</button>
         <div class="rp-sep"></div>
         <div class="rp-lbl">系统与创作者中枢</div>
         <a href="#today">今日执行</a><a href="#wendy">Wendy</a><a href="#business">经营与归因</a>
@@ -730,6 +742,12 @@
       };
     };
 
+    const mainPillEl = document.getElementById('mainPill');
+    if (mainPillEl && typeof ResizeObserver !== 'undefined') {
+      new ResizeObserver(() => {
+        moveThumb(mainPillEl, document.getElementById('mainThumb'), '.lg-tab.on', true);
+      }).observe(mainPillEl);
+    }
     window.addEventListener('resize', () => {
       moveThumb(document.getElementById('mainPill'), document.getElementById('mainThumb'), '.lg-tab.on', true);
       moveThumb(document.getElementById('subBar'), document.getElementById('subThumb'), '.lg-subtab.on', true);
@@ -767,6 +785,7 @@
     }
     const sysDot = document.getElementById('sysDot');
     if (sysDot) sysDot.className = `dot ${PS.backendOnline === false ? 'bad' : (PS.S.daemon.running ? 'live' : 'bad')}`;
+    requestAnimationFrame(() => moveThumb(document.getElementById('mainPill'), document.getElementById('mainThumb'), '.lg-tab.on', true));
   }
 
   function syncTopNav(ws, active) {
