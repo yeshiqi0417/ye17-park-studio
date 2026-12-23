@@ -1441,7 +1441,9 @@
       ? [['总览', '#ops'], [curPlat?.name || platKey, `#ops/${platKey}`]]
       : [['运营', '#ops']];
 
-    const topStripHtml = platKey ? `
+    const isOpsMode = PS.getAppMode() === 'ops';
+    // 运营模式下顶栏已经是 [总览 | 小红书 | 抖音 | 视频号 | X]，绝不重复画第二排平台按钮
+    const topStripHtml = isOpsMode ? '' : (platKey ? `
       <div class="ops-strip">
         <a href="#ops" class="ops-pill-link">← 总览</a>
         <div class="row" style="gap:7px;align-items:center">
@@ -1468,7 +1470,7 @@
         </div>
         <button type="button" class="btn primary s" id="btnSyncOpsAll" style="flex-shrink:0">同步 4 平台</button>
       </div>
-    `;
+    `);
 
     const listHtml = !visibleItems.length ? `
       <div class="ops-empty">
@@ -1526,15 +1528,22 @@
 
         <section class="ops-sheet">
           <div class="ops-sheet-bar">
-            <div class="row" style="gap:8px;align-items:baseline">
-              <b style="font-size:15px">${opsExpandAll ? `全部留言与私信` : `需要回复`}</b>
+            <div class="row" style="gap:8px;align-items:center">
+              <b style="font-size:15px">${opsExpandAll ? '全部留言与私信' : '需要回复'}</b>
               <span class="sub mono" style="font-size:12.5px">${opsExpandAll ? `${visibleItems.length} / ${totalCount}` : needsCount}</span>
+              ${(platKey && curPlat?.loginState === 'warn') ? `<a class="pill warn" href="#settings" style="font-size:11px;text-decoration:none" title="${PS.esc(curPlat?.loginDetail || '')}">需重新扫码 ›</a>` : ''}
             </div>
-            <div class="row" style="gap:6px;align-items:center">
+            <div class="row" style="gap:6px;align-items:center;flex-wrap:wrap">
               ${dmOpenCount > 0 || opsOnlyDm ? `<button type="button" class="ops-toggle ${opsOnlyDm ? 'on' : ''}" id="btnOnlyDm">只看私信${dmOpenCount ? ` (${dmOpenCount})` : ''}</button>` : ''}
               <button type="button" class="ops-toggle ${opsExpandAll ? 'on' : ''}" id="btnToggleExpandAll">
                 ${opsExpandAll ? '只看需要回复' : `展开全部 (${totalCount})`}
               </button>
+              ${(isOpsMode && platKey) ? `
+                <button type="button" class="ops-toggle" data-open-plat="${PS.esc(platKey)}" data-open-kind="comment">评论页 ↗</button>
+                <button type="button" class="ops-toggle" data-open-plat="${PS.esc(platKey)}" data-open-kind="dm">私信页 ↗</button>
+                <button type="button" class="btn primary s" id="btnSyncOpsOne" style="height:28px">同步</button>
+              ` : ''}
+              ${(isOpsMode && !platKey) ? `<button type="button" class="btn primary s" id="btnSyncOpsAll" style="height:28px">同步 4 平台</button>` : ''}
             </div>
           </div>
 

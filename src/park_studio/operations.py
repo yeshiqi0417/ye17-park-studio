@@ -1174,8 +1174,8 @@ OPS_PLATFORMS: tuple[dict[str, str], ...] = (
     {
         "id": "xhs",
         "name": "小红书",
-        "commentUrl": "https://creator.xiaohongshu.com/comment/manage",
-        "dmUrl": "https://creator.xiaohongshu.com/im",
+        "commentUrl": "https://www.xiaohongshu.com/notification",
+        "dmUrl": "https://www.xiaohongshu.com/chat?channel_id=&channel_type=web_engagement_notification_page",
     },
     {
         "id": "douyin",
@@ -1193,7 +1193,7 @@ OPS_PLATFORMS: tuple[dict[str, str], ...] = (
         "id": "x",
         "name": "X",
         "commentUrl": "https://x.com/notifications/mentions",
-        "dmUrl": "https://x.com/messages",
+        "dmUrl": "https://x.com/i/chat",
     },
 )
 OPS_PLATFORM_MAP: dict[str, dict[str, str]] = {p["id"]: p for p in OPS_PLATFORMS}
@@ -1430,9 +1430,9 @@ def _extract_bio_tag(bio: str) -> str:
     s = re.sub(r"(?:vx|微信|绿泡泡|地球号|商务合作|合作联系|邮箱)[^，。|/｜\n]{0,30}", "", s, flags=re.I)
     parts = [p.strip(" ·•|-｜—，。！!？?") for p in re.split(r"[|｜/。\n；;，,]+", s) if p.strip(" ·•|-｜—，。！!？?")]
     for p in parts:
-        if 2 <= len(p) <= 18 and not re.fullmatch(r"[\d\W]+", p):
+        if 2 <= len(p) <= 18 and not re.fullmatch(r"[\d\W]+", p) and not re.fullmatch(r"@[A-Za-z0-9_.-]+", p):
             return p
-    return (parts[0][:16] + "…") if parts else ""
+    return ""
 
 
 def _looks_english(text: str) -> bool:
@@ -1936,35 +1936,122 @@ def convert_ops_item_to_client(
     }
 
 
-async def _scan_dom_cards_cdp(
+async def _scan_tab_cdp(
     cfg: dict[str, Any],
     *,
     url: str,
     login_hints: tuple[str, ...],
     js_extract: str,
-    wait_s: float = 4.0,
+    wait_s: float = 5.0,
+    api_url_hints: tuple[str, ...] = (),
+    bring_to_front: bool = False,
 ) -> dict[str, Any]:
-    """通用只读 CDP DOM 读取器（严禁写操作、遇到登录页或验证码立即停止并上报）。"""
+    """基于直接 Tab WebSocket（PUT /json/new）的只读 CDP 采集器，绕开 Chrome 159 空窗口 background tab 卡在 about:blank 的问题，并支持同时拦截 XHR JSON。"""
     import asyncio
+    import urllib.request
+    import websockets
     from . import cdp
 
     st = cdp.chrome_status(cfg)
     if not st.get("online"):
-        st = cdp.ensure_chrome(cfg, foreground=False)
+        st = cdp.ensure_chrome(cfg, foreground=bring_to_front)
+    port = int(st.get("port") or 9333)
 
-    async def inspect(sid: str, _tid: str) -> dict[str, Any]:
-        await asyncio.sleep(wait_s)
-        href = str(await client.evaluate(sid, "location.href") or "").lower()
-        body_head = str(await client.evaluate(sid, "(document.body && document.body.innerText || '').slice(0, 800)") or "")
-        if any(h in href for h in login_hints):
-            return {"ok": False, "authExpired": True, "blockedCaptcha": False, "items": [], "error": "登录态已过期，请先去「系统」重新扫码"}
-        if re.search(r"请完成下列验证|安全验证|滑动拼图|captcha", body_head, re.I):
-            return {"ok": False, "authExpired": False, "blockedCaptcha": True, "items": [], "error": "触发平台安全验证，已自动停止"}
-        rows = await client.evaluate(sid, js_extract)
-        return {"ok": True, "authExpired": False, "blockedCaptcha": False, "items": rows if isinstance(rows, list) else [], "error": ""}
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/json/new?about:blank", method="PUT")
+    tab = json.loads(urllib.request.urlopen(req, timeout=5).read().decode())
+    tid = tab["id"]
+    ws_url = tab["webSocketDebuggerUrl"]
+    mid = 0
+    futures: dict[int, asyncio.Future[Any]] = {}
+    pending_net: dict[str, str] = {}
+    api_bodies: list[dict[str, Any]] = []
 
-    async with cdp.CDPClient(st["ws_url"], cmd_timeout=25.0) as client:
-        return await client.with_tab(url, inspect, wait_s=0.0)
+    try:
+        async with websockets.connect(ws_url, max_size=32 * 1024 * 1024) as ws:
+            async def send(method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+                nonlocal mid
+                mid += 1
+                i = mid
+                fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+                futures[i] = fut
+                await ws.send(json.dumps({"id": i, "method": method, "params": params or {}}))
+                return await asyncio.wait_for(fut, timeout=20.0)
+
+            async def fetch_body(rid: str, rurl: str) -> None:
+                try:
+                    res = await send("Network.getResponseBody", {"requestId": rid})
+                    b = res.get("body", "")
+                    if b and b.strip().startswith("{"):
+                        api_bodies.append({"url": rurl, "data": json.loads(b)})
+                except Exception:
+                    pass
+
+            async def reader() -> None:
+                async for raw in ws:
+                    msg = json.loads(raw)
+                    if "id" in msg:
+                        fut = futures.pop(msg["id"], None)
+                        if fut and not fut.done():
+                            if "error" in msg:
+                                fut.set_exception(RuntimeError(str(msg["error"])))
+                            else:
+                                fut.set_result(msg.get("result", {}))
+                    elif api_url_hints:
+                        m = msg.get("method", "")
+                        p = msg.get("params", {})
+                        if m == "Network.responseReceived":
+                            u = str((p.get("response") or {}).get("url") or "")
+                            if any(h in u.lower() for h in api_url_hints):
+                                pending_net[p["requestId"]] = u
+                        elif m == "Network.loadingFinished":
+                            rid = p.get("requestId")
+                            if rid in pending_net:
+                                asyncio.create_task(fetch_body(rid, pending_net.pop(rid)))
+
+            read_task = asyncio.create_task(reader())
+            await send("Page.enable")
+            await send("Runtime.enable")
+            if api_url_hints:
+                await send("Network.enable")
+            if bring_to_front:
+                try:
+                    await send("Page.bringToFront")
+                except Exception:
+                    pass
+            await send("Page.navigate", {"url": url})
+            await asyncio.sleep(wait_s)
+            # 等异步响应体读取落完
+            if api_url_hints:
+                await asyncio.sleep(0.8)
+
+            async def eval_js(expr: str) -> Any:
+                r = await send("Runtime.evaluate", {"expression": expr, "returnByValue": True, "awaitPromise": True})
+                return (r.get("result") or {}).get("value")
+
+            href = str(await eval_js("location.href") or "").lower()
+            body_head = str(await eval_js("(document.body && document.body.innerText || '').slice(0, 900)") or "")
+            if any(h in href for h in login_hints):
+                read_task.cancel()
+                return {"ok": False, "authExpired": True, "blockedCaptcha": False, "items": [], "apiBodies": api_bodies, "bodyHead": body_head, "error": "登录态已过期，请先去「系统」重新扫码"}
+            if re.search(r"请完成下列验证|安全验证|滑动拼图|captcha", body_head, re.I):
+                read_task.cancel()
+                return {"ok": False, "authExpired": False, "blockedCaptcha": True, "items": [], "apiBodies": api_bodies, "bodyHead": body_head, "error": "触发平台安全验证，已自动停止"}
+            rows = await eval_js(js_extract) if js_extract else []
+            read_task.cancel()
+            return {
+                "ok": True,
+                "authExpired": False,
+                "blockedCaptcha": False,
+                "items": rows if isinstance(rows, list) else [],
+                "apiBodies": api_bodies,
+                "bodyHead": body_head,
+                "error": "",
+            }
+    finally:
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/json/close/{tid}", timeout=3)
+        except Exception:
+            pass
 
 
 async def scan_ops_platform_cdp(
@@ -2009,7 +2096,7 @@ async def scan_ops_platform_cdp(
           return out;
         })()"""
         try:
-            r_dm = await _scan_dom_cards_cdp(cfg, url=spec["dmUrl"], login_hints=("login", "passport"), js_extract=dm_js, wait_s=4.5)
+            r_dm = await _scan_tab_cdp(cfg, url=spec["dmUrl"], login_hints=("login", "passport"), js_extract=dm_js, wait_s=5.0)
             if r_dm.get("authExpired"):
                 auth_expired = True
             if r_dm.get("blockedCaptcha"):
@@ -2035,18 +2122,18 @@ async def scan_ops_platform_cdp(
     elif pid == "xhs":
         cm_js = """(() => {
           const out = [];
-          const rows = document.querySelectorAll('[class*="comment-item"], [class*="commentItem"], .d-table-row, tr');
-          for (const el of Array.from(rows).slice(0, 35)) {
-            const lines = (el.innerText || '').split('\\n').map(s => s.trim()).filter(s => s && !/^(回复|删除|举报|置顶|点赞)$/.test(s));
-            if (lines.length >= 2) {
-              out.push({ authorName: lines[0].slice(0, 40), text: lines[1].slice(0, 280), workTitle: (lines[2] || '').slice(0, 60) });
+          const sels = '.container .item, .notification-item, [class*="mention-item"], [class*="comment-item"], .tabs-content-container > div > div';
+          for (const el of Array.from(document.querySelectorAll(sels)).slice(0, 40)) {
+            const lines = (el.innerText || '').split('\\n').map(s => s.trim()).filter(s => s && !/^(回复|删除|赞|收藏|评论和@|赞和收藏|新增关注)$/.test(s));
+            if (lines.length >= 2 && lines[1].length >= 2) {
+              out.push({ authorName: lines[0].slice(0, 40), text: lines.slice(1).join(' ').slice(0, 260), workTitle: '小红书通知' });
             }
           }
           return out;
         })()"""
         dm_js = """(() => {
           const out = [];
-          const rows = document.querySelectorAll('[class*="conversation"], [class*="chat-item"], [class*="message-item"], [class*="session"]');
+          const rows = document.querySelectorAll('[class*="conversation"], [class*="chat-item"], [class*="session-item"], [class*="contact-item"]');
           for (const el of Array.from(rows).slice(0, 30)) {
             const lines = (el.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
             if (lines.length >= 2) {
@@ -2056,34 +2143,73 @@ async def scan_ops_platform_cdp(
           return out;
         })()"""
         try:
-            r_cm = await _scan_dom_cards_cdp(cfg, url=spec["commentUrl"], login_hints=("/login",), js_extract=cm_js, wait_s=4.5)
+            r_cm = await _scan_tab_cdp(
+                cfg,
+                url=spec["commentUrl"],
+                login_hints=("/login",),
+                js_extract=cm_js,
+                wait_s=6.0,
+                api_url_hints=("you/mentions", "comment/list", "notification"),
+                bring_to_front=True,
+            )
             if r_cm.get("authExpired"):
                 auth_expired = True
             if r_cm.get("blockedCaptcha"):
                 blocked_captcha = True
-            if r_cm.get("items"):
+            norm: list[dict[str, Any]] = []
+            # 优先从拦截到的 XHS 官方 mentions API JSON 解析
+            for ab in r_cm.get("apiBodies") or []:
+                data = (ab.get("data") or {}).get("data") or {}
+                for ml in (data.get("message_list") or data.get("comments") or []):
+                    if not isinstance(ml, dict):
+                        continue
+                    u = ml.get("user_info") or ml.get("user") or {}
+                    ci = ml.get("comment_info") or {}
+                    ii = ml.get("item_info") or {}
+                    text = str(ci.get("content") or ml.get("content") or ml.get("title") or "").strip()
+                    author = str(u.get("nickname") or "小红书用户").strip()
+                    cid = str(ci.get("id") or ml.get("id") or "").strip()
+                    wid = str(ii.get("id") or "xhs_notif").strip()
+                    wtitle = str(ii.get("content") or ii.get("title") or "小红书笔记").strip()[:60]
+                    ts = int(ml.get("time") or ci.get("create_time") or time.time())
+                    if cid and text:
+                        norm.append({
+                            "work_id": wid,
+                            "comment_id": cid,
+                            "work_title": wtitle,
+                            "author_name": author,
+                            "text": text,
+                            "comment_ts": ts,
+                        })
+            if not norm and r_cm.get("items"):
                 now_ts = int(time.time())
-                norm = [
-                    {
-                        "work_id": _hl.sha1(f"xhs:{it.get('workTitle') or 'comment'}".encode()).hexdigest()[:12],
-                        "comment_id": _hl.sha1(f"xhs:{it['authorName']}:{it['text']}".encode()).hexdigest()[:14],
-                        "work_title": it.get("workTitle") or "小红书笔记",
-                        "author_name": it["authorName"],
-                        "text": it["text"],
-                        "comment_ts": now_ts,
-                    }
-                    for it in r_cm["items"]
-                    if it.get("authorName") and it.get("text")
-                ]
+                for it in r_cm["items"]:
+                    if it.get("authorName") and it.get("text"):
+                        norm.append({
+                            "work_id": "xhs_notif",
+                            "comment_id": _hl.sha1(f"xhs:{it['authorName']}:{it['text']}".encode()).hexdigest()[:14],
+                            "work_title": it.get("workTitle") or "小红书笔记",
+                            "author_name": it["authorName"],
+                            "text": it["text"],
+                            "comment_ts": now_ts,
+                        })
+            if norm:
                 comments_saved += upsert_platform_comments(conn, "xhs", norm)["saved"]
         except Exception as exc:
             errors.append(f"小红书评论: {exc}")
         if not auth_expired and not blocked_captcha:
             try:
-                r_dm = await _scan_dom_cards_cdp(cfg, url=spec["dmUrl"], login_hints=("/login",), js_extract=dm_js, wait_s=4.0)
+                r_dm = await _scan_tab_cdp(
+                    cfg,
+                    url=spec["dmUrl"],
+                    login_hints=("/login",),
+                    js_extract=dm_js,
+                    wait_s=5.5,
+                    api_url_hints=("im/", "chat", "conversation", "message"),
+                )
                 if r_dm.get("items"):
                     now_ts = int(time.time())
-                    norm = [
+                    norm_dm = [
                         {
                             "thread_id": _hl.sha1(f"xhs:{it['senderName']}".encode()).hexdigest()[:12],
                             "message_id": _hl.sha1(f"xhs:{it['senderName']}:{it['text']}".encode()).hexdigest()[:14],
@@ -2095,94 +2221,98 @@ async def scan_ops_platform_cdp(
                         for it in r_dm["items"]
                         if it.get("senderName") and it.get("text")
                     ]
-                    dms_saved += upsert_dm_messages(conn, "xhs", norm)["saved"]
+                    dms_saved += upsert_dm_messages(conn, "xhs", norm_dm)["saved"]
             except Exception as exc:
                 errors.append(f"小红书私信: {exc}")
 
     elif pid == "channels":
-        cm_js = """(() => {
-          const out = [];
-          const rows = document.querySelectorAll('.comment-item, [class*="comment_item"], [class*="comment-row"], .weui-desktop-table__bd tr');
-          for (const el of Array.from(rows).slice(0, 35)) {
-            const lines = (el.innerText || '').split('\\n').map(s => s.trim()).filter(s => s && !/^(回复|删除|精选|置顶)$/.test(s));
-            if (lines.length >= 2) {
-              out.push({ authorName: lines[0].slice(0, 40), text: lines[1].slice(0, 280), workTitle: (lines[2] || '').slice(0, 60) });
-            }
+        # 直接在视频号助手域内探测 auth_data + comment_list（准确识别 300333 登录失效）
+        ch_js = """(async () => {
+          const auth = await fetch('/cgi-bin/mmfinderassistant-bin/auth/auth_data', {
+            method: 'POST', credentials: 'include', headers: {'Content-Type': 'application/json'}, body: '{}'
+          }).then(r => r.json()).catch(() => null);
+          if (!auth || auth.errCode !== 0) {
+            return [{ _authExpired: true, errCode: auth ? auth.errCode : -1 }];
           }
-          return out;
-        })()"""
-        dm_js = """(() => {
-          const out = [];
-          const rows = document.querySelectorAll('[class*="session"], [class*="msg-item"], [class*="chat_item"], .weui-desktop-list__item');
-          for (const el of Array.from(rows).slice(0, 30)) {
-            const lines = (el.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
-            if (lines.length >= 2) {
-              out.push({ senderName: lines[0].slice(0, 40), text: lines.slice(1).join(' ').slice(0, 240) });
-            }
-          }
-          return out;
+          const cm = await fetch('/cgi-bin/mmfinderassistant-bin/comment/comment_list', {
+            method: 'POST', credentials: 'include', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({ pageSize: 30, currentPage: 1, reqScene: 7 })
+          }).then(r => r.json()).catch(() => null);
+          const list = (cm && cm.errCode === 0 && cm.data && (cm.data.commentList || cm.data.list)) || [];
+          return list.map(x => ({
+            workId: String(x.objectId || x.exportId || 'channels'),
+            commentId: String(x.commentId || x.id || ''),
+            workTitle: String(x.objectDesc || x.title || '视频号作品').slice(0, 60),
+            authorName: String(x.commentNickname || x.nickname || '微信用户').slice(0, 40),
+            text: String(x.commentContent || x.content || '').slice(0, 300),
+            ts: Number(x.commentCreatetime || x.createTime || 0)
+          })).filter(x => x.text);
         })()"""
         try:
-            r_cm = await _scan_dom_cards_cdp(cfg, url=spec["commentUrl"], login_hints=("/login",), js_extract=cm_js, wait_s=4.5)
-            if r_cm.get("authExpired"):
+            r_cm = await _scan_tab_cdp(cfg, url="https://channels.weixin.qq.com/platform", login_hints=("/login",), js_extract=ch_js, wait_s=4.5)
+            rows = r_cm.get("items") or []
+            if r_cm.get("authExpired") or (rows and isinstance(rows[0], dict) and rows[0].get("_authExpired")):
                 auth_expired = True
-            if r_cm.get("items"):
+            elif rows:
                 now_ts = int(time.time())
                 norm = [
                     {
-                        "work_id": _hl.sha1(f"ch:{it.get('workTitle') or 'post'}".encode()).hexdigest()[:12],
-                        "comment_id": _hl.sha1(f"ch:{it['authorName']}:{it['text']}".encode()).hexdigest()[:14],
-                        "work_title": it.get("workTitle") or "视频号作品",
-                        "author_name": it["authorName"],
-                        "text": it["text"],
-                        "comment_ts": now_ts,
+                        "work_id": str(it.get("workId") or "channels"),
+                        "comment_id": str(it.get("commentId") or _hl.sha1(f"ch:{it['authorName']}:{it['text']}".encode()).hexdigest()[:14]),
+                        "work_title": str(it.get("workTitle") or "视频号作品"),
+                        "author_name": str(it.get("authorName") or "微信用户"),
+                        "text": str(it.get("text") or ""),
+                        "comment_ts": int(it.get("ts") or now_ts),
                     }
-                    for it in r_cm["items"]
-                    if it.get("authorName") and it.get("text")
+                    for it in rows
+                    if it.get("text")
                 ]
                 comments_saved += upsert_platform_comments(conn, "channels", norm)["saved"]
         except Exception as exc:
-            errors.append(f"视频号评论: {exc}")
-        if not auth_expired:
-            try:
-                r_dm = await _scan_dom_cards_cdp(cfg, url=spec["dmUrl"], login_hints=("/login",), js_extract=dm_js, wait_s=4.0)
-                if r_dm.get("authExpired"):
-                    auth_expired = True
-                if r_dm.get("items"):
-                    now_ts = int(time.time())
-                    norm = [
-                        {
-                            "thread_id": _hl.sha1(f"ch:{it['senderName']}".encode()).hexdigest()[:12],
-                            "message_id": _hl.sha1(f"ch:{it['senderName']}:{it['text']}".encode()).hexdigest()[:14],
-                            "sender_name": it["senderName"],
-                            "text": it["text"],
-                            "msg_ts": now_ts,
-                            "url": spec["dmUrl"],
-                        }
-                        for it in r_dm["items"]
-                        if it.get("senderName") and it.get("text")
-                    ]
-                    dms_saved += upsert_dm_messages(conn, "channels", norm)["saved"]
-            except Exception as exc:
-                errors.append(f"视频号私信: {exc}")
+            errors.append(f"视频号: {exc}")
 
     elif pid == "x":
+        # 兼容 2026 X 新版 <article class="flex flex-col gap-1"> 以及旧版 article[data-testid="tweet"]
         cm_js = """(() => {
           const out = [];
-          for (const art of Array.from(document.querySelectorAll('article[data-testid="tweet"]')).slice(0, 30)) {
-            const nameEl = art.querySelector('[data-testid="User-Name"]');
-            const txtEl = art.querySelector('[data-testid="tweetText"]');
+          const arts = document.querySelectorAll('article[data-testid="tweet"], article');
+          for (const art of Array.from(arts).slice(0, 35)) {
+            const raw = (art.innerText || '').trim();
+            if (!raw || raw.length < 4) continue;
             const linkEl = art.querySelector('a[href*="/status/"]');
-            const author = (nameEl?.innerText || '').split('\\n')[0].trim();
-            const text = (txtEl?.innerText || '').trim();
-            const href = linkEl?.href || '';
-            if (author && text) out.push({ authorName: author.slice(0, 48), text: text.slice(0, 320), href });
+            const href = linkEl ? linkEl.href : '';
+            const lines = raw.split('\\n').map(s => s.trim()).filter(Boolean);
+            const handleIdx = lines.findIndex(l => /^@[A-Za-z0-9_]{1,20}$/.test(l));
+            let author = lines[0] || '';
+            let handle = '';
+            let bodyLines = [];
+            if (handleIdx >= 0) {
+              author = lines.slice(0, handleIdx).join(' ').trim() || lines[handleIdx];
+              handle = lines[handleIdx];
+              bodyLines = lines.slice(handleIdx + 1).filter(l =>
+                !/^(·|Replying to|@[A-Za-z0-9_]+|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|\\d+[smhd]?|\\d+)$/i.test(l)
+                && !/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\\s+\\d+/i.test(l)
+                && !/^Replying to /i.test(l)
+              );
+            } else {
+              const nameEl = art.querySelector('[data-testid="User-Name"]');
+              const txtEl = art.querySelector('[data-testid="tweetText"]');
+              author = (nameEl?.innerText || lines[0] || '').split('\\n')[0].trim();
+              bodyLines = txtEl ? [(txtEl.innerText || '').trim()] : lines.slice(1);
+            }
+            const text = bodyLines.join(' ').replace(/\\s+\\d+(?:\\s+\\d+)*$/, '').trim();
+            if (author && text && text.length >= 2) {
+              out.push({ authorName: author.slice(0, 48), handle, text: text.slice(0, 320), href });
+            }
           }
           return out;
         })()"""
         dm_js = """(() => {
           const out = [];
-          for (const row of Array.from(document.querySelectorAll('[data-testid="conversation"]')).slice(0, 30)) {
+          if (/X Chat is not currently available/i.test(document.body?.innerText || '')) {
+            return [{ _chatUnavailable: true }];
+          }
+          for (const row of Array.from(document.querySelectorAll('[data-testid="conversation"], [role="listitem"]')).slice(0, 30)) {
             const lines = (row.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
             if (lines.length >= 2) {
               out.push({ senderName: lines[0].slice(0, 48), text: lines.slice(1).join(' ').slice(0, 260) });
@@ -2191,7 +2321,7 @@ async def scan_ops_platform_cdp(
           return out;
         })()"""
         try:
-            r_cm = await _scan_dom_cards_cdp(cfg, url=spec["commentUrl"], login_hints=("/i/flow/login", "/login"), js_extract=cm_js, wait_s=4.5)
+            r_cm = await _scan_tab_cdp(cfg, url=spec["commentUrl"], login_hints=("/i/flow/login", "/login"), js_extract=cm_js, wait_s=6.0)
             if r_cm.get("authExpired"):
                 auth_expired = True
             if r_cm.get("items"):
@@ -2205,20 +2335,29 @@ async def scan_ops_platform_cdp(
                         "comment_id": cid,
                         "work_title": "X 提及与回复",
                         "author_name": it["authorName"],
+                        "author_bio": "",
                         "text": it["text"],
                         "comment_ts": now_ts,
                     })
                 comments_saved += upsert_platform_comments(conn, "x", norm)["saved"]
+                # 同步成功说明 X 真实已登录，顺手把 platform_status 纠正为 ok
+                conn.execute(
+                    "UPDATE platform_status SET state='ok', detail='已登录（X 提及同步正常）', updated_at=? WHERE platform='x'",
+                    (db.now_iso(),),
+                )
         except Exception as exc:
             errors.append(f"X 提及: {exc}")
         if not auth_expired:
             try:
-                r_dm = await _scan_dom_cards_cdp(cfg, url=spec["dmUrl"], login_hints=("/i/flow/login", "/login"), js_extract=dm_js, wait_s=4.5)
+                r_dm = await _scan_tab_cdp(cfg, url=spec["dmUrl"], login_hints=("/i/flow/login", "/login"), js_extract=dm_js, wait_s=5.5)
+                rows_dm = r_dm.get("items") or []
                 if r_dm.get("authExpired"):
                     auth_expired = True
-                if r_dm.get("items"):
+                elif rows_dm and isinstance(rows_dm[0], dict) and rows_dm[0].get("_chatUnavailable"):
+                    errors.append("X Chat 网页端当前提示暂不可用")
+                elif rows_dm:
                     now_ts = int(time.time())
-                    norm = [
+                    norm_dm = [
                         {
                             "thread_id": _hl.sha1(f"x:{it['senderName']}".encode()).hexdigest()[:12],
                             "message_id": _hl.sha1(f"x:{it['senderName']}:{it['text']}".encode()).hexdigest()[:14],
@@ -2227,14 +2366,19 @@ async def scan_ops_platform_cdp(
                             "msg_ts": now_ts,
                             "url": spec["dmUrl"],
                         }
-                        for it in r_dm["items"]
+                        for it in rows_dm
                         if it.get("senderName") and it.get("text")
                     ]
-                    dms_saved += upsert_dm_messages(conn, "x", norm)["saved"]
+                    dms_saved += upsert_dm_messages(conn, "x", norm_dm)["saved"]
             except Exception as exc:
                 errors.append(f"X 私信: {exc}")
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if auth_expired:
+        conn.execute(
+            "UPDATE platform_status SET state='warn', detail=?, updated_at=? WHERE platform=?",
+            (f"{spec['name']}登录已失效，请点「去登录」重新扫码", db.now_iso(), pid),
+        )
     status_str = "warn" if (auth_expired or blocked_captcha or errors) else "ok"
     err_msg = "登录已过期，请重新扫码" if auth_expired else ("触发验证码已暂停" if blocked_captcha else "；".join(errors)[:160])
     conn.execute(

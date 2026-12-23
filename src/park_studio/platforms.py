@@ -281,11 +281,25 @@ async def _probe_one(client: cdp.CDPClient, pid: str) -> dict[str, Any]:
                 if "/i/flow/login" in low or "/login" in low:
                     return {"state": "warn", "detail": "X 未登录，请点「去登录」"}
                 prof = await client.evaluate(
-                    sid, "(document.querySelector('a[data-testid=AppTabBar_Profile_Link]')||{}).getAttribute?.('href')||''"
+                    sid,
+                    """(() => {
+                      const a1 = document.querySelector('a[data-testid="AppTabBar_Profile_Link"]');
+                      if (a1 && a1.getAttribute('href')) return a1.getAttribute('href');
+                      const links = Array.from(document.querySelectorAll('a[href]'));
+                      const profA = links.find(a => /^(Profile|个人资料)$/i.test((a.innerText || '').trim()) && /^\\/[A-Za-z0-9_]{1,20}$/.test(a.getAttribute('href') || ''));
+                      if (profA) return profA.getAttribute('href');
+                      const hasLoggedInNav = links.some(a => a.getAttribute('href') === '/compose/post') && links.some(a => (a.getAttribute('href') || '').startsWith('/notifications'));
+                      if (hasLoggedInNav) {
+                        const m = (document.body?.innerText || '').match(/@([A-Za-z0-9_]{2,20})/);
+                        return m ? '/' + m[1] : '/me';
+                      }
+                      return '';
+                    })()""",
                 )
                 if prof:
                     handle = str(prof).strip("/")
-                    return {"state": "ok", "detail": f"已登录（@{handle}）"}
+                    label = f"@{handle}" if handle and handle != "me" else "X 账号"
+                    return {"state": "ok", "detail": f"已登录（{label}）"}
                 last_reason = "未检测到 X 登录态（可能未登录或代理受限）"
 
             elif pid == "wechat":
