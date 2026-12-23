@@ -7,8 +7,11 @@ from typing import Any
 
 import yaml
 
+VALID_APP_MODES: tuple[str, ...] = ("full", "ops", "content")
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "owner": "Creator",
+    "appMode": "full",              # full（全功能）| ops（纯运营监控）| content（纯内容生产与发布）
     "aiBackend": "gemini",          # gemini | claude | codex | api
     "aiModel": "neon",              # Gemini CLI 默认模型（留空则走 CLI 默认）
     "cutAgentBackend": "inherit",   # inherit（跟随全局）| gemini | claude | codex | custom
@@ -121,6 +124,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "conversion": True,
     },
 }
+
+
+def resolve_app_mode(cfg: dict[str, Any] | None = None) -> str:
+    """Resolve active root deployment mode: PARK_STUDIO_MODE env > config.appMode > 'full'."""
+    env_mode = os.environ.get("PARK_STUDIO_MODE", "").strip().lower()
+    if env_mode in VALID_APP_MODES:
+        return env_mode
+    raw = str((cfg or {}).get("appMode") or "full").strip().lower()
+    return raw if raw in VALID_APP_MODES else "full"
 
 
 def data_dir() -> Path:

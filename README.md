@@ -10,7 +10,7 @@
 [![FastAPI](https://img.shields.io/badge/FastAPI-local-009688.svg)](https://fastapi.tiangolo.com)
 [![MCP Server](https://img.shields.io/badge/MCP-20%20Tools%20%2B%20SSE-6e40c9.svg)](#agent-first--mcp-实时联动)
 [![macOS App](https://img.shields.io/badge/macOS-WKWebView%20DMG-111111.svg)](https://github.com/zinan92/park-studio/releases/latest)
-[![Tests](https://img.shields.io/badge/tests-101%20passed-22a06b.svg)](#验证与测试)
+[![Tests](https://img.shields.io/badge/tests-103%20passed-22a06b.svg)](#验证与测试)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 **0.8.0 · Park Studio Lite（云 SaaS + 本地 Client）+ CEO 经营闭环**
@@ -21,6 +21,10 @@
   - **独立云端 SaaS 与白标能力**：`park-studio cloud --with-lite --host 0.0.0.0 --port 8793` 一键启动云端账号、点数账本、渠道合伙人邀请码分成与白标定制；配套 macOS 白标打包脚本 [`scripts/build-lite-client.sh`](scripts/build-lite-client.sh) 与 Windows 一键安装脚本 [`scripts/install-lite.ps1`](scripts/install-lite.ps1)。
 - **CEO（Loop Designer）驾驶舱与唯一正本（SSoT）**（[`#ceo`](http://127.0.0.1:8792/#ceo)）：右上角常驻 `CEO` 入口，零缓存实时读取外部 `Wendy.md` 与 `Loop Design.md` 唯一正本（配置 `parkOsDir` / `originalOutputDir` / `transcriptDir`），联动本机 SQLite 实时 4 阶 **Chain of Evals** 自动定位唯一核心矛盾；新增 MCP 工具 `studio_get_ceo_context`。
 - **自动获客 · 评论区真老板雷达**（[`#ops`](http://127.0.0.1:8792/#ops)）：只读 CDP 扫描抖音创作者中心评论并同步抓取评论者主页简介与 IP，按 **Who（主页简介 70%）× Signal（评论意向 30%）** 双维分级 `S 真老板 / A 专业 IP / B 中间人 / C 普通口令`（严禁自动群回评论）。
+- **Root 级三模式部署（`full` / `content` / `ops` · 支持双机分工）**：
+  - `park-studio serve --mode full`（完整中控：`http://127.0.0.1:8792/`）
+  - `park-studio serve --mode content`（纯内容机：`http://127.0.0.1:8792/content` — 聚焦选题、剪辑、封面与发布，零运营干扰）
+  - `park-studio serve --mode ops`（纯运营机：`http://127.0.0.1:8792/ops` — 自动关闭原片监听，顶部收敛为 `总览 | 小红书 | 抖音 | 视频号 | X`，默认只推**必须回复的私信与高意向评论**，有空时一键**展开全部留言与私信**）
 - **内置 Park 每日 AI 情报 RSS 订阅（零 Obsidian 开箱即看）**：默认接入 [`https://park-ai-intel.com/newsletter/feed.xml`](https://park-ai-intel.com/newsletter/feed.xml) 并本地缓存（15 分钟刷新、断网回退旧缓存），本地有 Obsidian 日报时自动优先本地、缺失期次自动用 RSS 补齐，完整支持深读正文、搞钱与增长亮点置顶及一键加入选题。
 - **0.7.0 每日 120 分钟专注工作台**（[`#today`](http://127.0.0.1:8792/#today) / [`#business`](http://127.0.0.1:8792/#business)）：单主焦点计时、外部资源试做 ROI 评估、发布回执三态核验、支付凭证防重入账、可恢复后台任务与自动剪辑/标题偏好学习。新安装默认零演示数据（仅 `PARK_STUDIO_DEMO=1` 开启演示）。
 
@@ -152,12 +156,17 @@ park-studio mcp config                # 查看标准 JSON / TOML 配置片段
 
 ## 快速开始
 
-### 方式 A：一行源码安装 + 后台常驻（推荐，直接用浏览器 `localhost:8792` + MCP）
+### 方式 A：一行源码安装 + 三模式按需启动（Full / Content Only / OPS Only）
 
 ```bash
 git clone https://github.com/zinan92/park-studio.git
 cd park-studio
 bash scripts/install.sh
+
+# 或按电脑分工选择 Root 级部署模式（也支持环境变量 PARK_STUDIO_MODE=full|content|ops）：
+park-studio serve --mode full      # 完整模式（默认：内容生产 + 运营闭环）
+park-studio serve --mode content   # 纯内容模式（/content：拍片、剪辑、封面、发布）
+park-studio serve --mode ops       # 纯运营模式（/ops：小红书/抖音/视频号/X 评论与私信聚合收件箱）
 ```
 
 启动后浏览器打开 `http://127.0.0.1:8792/` 即可使用。想让它**开机后台静默常驻**（不用开桌面 App 壳子，`localhost:8792` 和 MCP 永远在线）：

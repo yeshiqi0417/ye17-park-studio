@@ -478,6 +478,7 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
             "ok": True,
             "version": __version__,
             "data_dir": str(config.data_dir()),
+            "appMode": config.resolve_app_mode(cfg),
             "vault": vault.vault_status(cfg),
             "agents": ai.detect_agents(),
             "active_ai": {"backend": cfg.get("aiBackend"), "model": cfg.get("aiModel")},
@@ -549,6 +550,7 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
         needs_onboarding = (not bool(cfg.get("onboardingDone"))) and (not already_checked)
         return {
             "config": cfg,
+            "appMode": config.resolve_app_mode(cfg),
             "needsOnboarding": needs_onboarding,
             "vaultStatus": vault.vault_status(cfg),
             "chromeStatus": cdp.chrome_status(cfg),
@@ -603,6 +605,7 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
             "proactive": proactive.get_proactive_status(conn, cfg),
             "cliAdapters": platform_cli.list_adapters_status(cfg),
             "opsOverview": operations.build_ops_overview(conn, cfg),
+            "opsHub": operations.build_ops_hub(conn, cfg),
         }
 
     def _build_lifecycle(cfg: dict[str, Any] | None = None) -> list[dict[str, Any]]:
@@ -1151,7 +1154,123 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
             db.log_event(conn, "认证", pid, "官方 CLI 登录成功", res.get("openId") or "已授权")
         return {**res, "adapters": platform_cli.list_adapters_status(config.load_config())}
 
-    # ── 运营闭环 API（实时转化漏斗 / 评论商机雷达 / 合规回复 / AI 分身状态） ──
+    # ── 运营闭环 API（4 平台聚合收件箱 / 实时转化漏斗 / 评论商机雷达 / 合规回复 / AI 分身状态） ──
+
+    @app.post("/api/mode")
+    def api_set_app_mode(req: dict[str, Any]) -> dict[str, Any]:
+        mode = str(req.get("mode") or "").strip().lower()
+        if mode not in config.VALID_APP_MODES:
+            raise HTTPException(400, f"无效模式：{mode}（仅支持 full / ops / content）")
+        os.environ.pop("PARK_STUDIO_MODE", None)
+        cfg = config.save_config({"appMode": mode})
+        db.log_event(conn, "系统", "部署模式", "切换工作模式", mode)
+        return {"ok": True, "appMode": config.resolve_app_mode(cfg), "config": cfg}
+
+    @app.get("/api/ops/hub")
+    def api_ops_hub() -> dict[str, Any]:
+        cfg = config.load_config()
+        return {"ok": True, **operations.build_ops_hub(conn, cfg)}
+
+    @app.post("/api/ops/sync")
+    async def api_ops_sync(req: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = req or {}
+        cfg = config.load_config()
+        pid = str(body.get("platform") or "all").strip().lower()
+        try:
+            if pid in ("", "all"):
+                return await operations.scan_all_ops_cdp(conn, cfg)
+            return await operations.scan_ops_platform_cdp(conn, pid, cfg)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(502, f"CDP 同步运营消息失败：{exc}") from exc
+
+    @app.post("/api/ops/item/mark-replied")
+    def api_ops_item_mark_replied(req: dict[str, Any]) -> dict[str, Any]:
+        kind = str(req.get("kind") or "comment").strip().lower()
+        platform = str(req.get("platform") or "douyin").strip().lower()
+        container_id = str(req.get("containerId") or req.get("workId") or "").strip()
+        item_id = str(req.get("itemId") or req.get("commentId") or "").strip()
+        text = str(req.get("text") or "").strip()
+        template_key = str(req.get("templateKey") or "custom").strip()
+        if not container_id or not item_id:
+            raise HTTPException(400, "缺少 containerId 或 itemId")
+        try:
+            return operations.mark_ops_item_replied(
+                conn,
+                kind=kind,
+                platform=platform,
+                container_id=container_id,
+                item_id=item_id,
+                text=text,
+                template_key=template_key,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/ops/item/status")
+    def api_ops_item_status(req: dict[str, Any]) -> dict[str, Any]:
+        kind = str(req.get("kind") or "comment").strip().lower()
+        platform = str(req.get("platform") or "douyin").strip().lower()
+        container_id = str(req.get("containerId") or req.get("workId") or "").strip()
+        item_id = str(req.get("itemId") or req.get("commentId") or "").strip()
+        status = str(req.get("status") or "").strip()
+        draft = req.get("draftReply")
+        tkey = str(req.get("templateKey") or "custom").strip()
+        if not container_id or not item_id:
+            raise HTTPException(400, "缺少 containerId 或 itemId")
+        return operations.update_ops_item_status(
+            conn,
+            kind=kind,
+            platform=platform,
+            container_id=container_id,
+            item_id=item_id,
+            status=status,
+            draft_reply=draft if isinstance(draft, str) else None,
+            template_key=tkey,
+        )
+
+    @app.post("/api/ops/item/to-client")
+    def api_ops_item_to_client(req: dict[str, Any]) -> dict[str, Any]:
+        kind = str(req.get("kind") or "comment").strip().lower()
+        platform = str(req.get("platform") or "douyin").strip().lower()
+        container_id = str(req.get("containerId") or req.get("workId") or "").strip()
+        item_id = str(req.get("itemId") or req.get("commentId") or "").strip()
+        if not container_id or not item_id:
+            raise HTTPException(400, "缺少 containerId 或 itemId")
+        try:
+            return operations.convert_ops_item_to_client(
+                conn,
+                kind=kind,
+                platform=platform,
+                container_id=container_id,
+                item_id=item_id,
+                niche=str(req.get("niche") or ""),
+                amount=int(req.get("amount") or 0),
+                next_step=str(req.get("nextStep") or "私信跟进需求与方案"),
+            )
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/api/ops/open-page")
+    async def api_ops_open_page(req: dict[str, Any]) -> dict[str, Any]:
+        cfg = config.load_config()
+        pid = str(req.get("platform") or "douyin").strip().lower()
+        kind = str(req.get("kind") or "comment").strip().lower()
+        custom_url = str(req.get("url") or "").strip()
+        spec = operations.OPS_PLATFORM_MAP.get(pid)
+        if not spec and not custom_url.startswith(("http://", "https://")):
+            raise HTTPException(400, f"未知平台：{pid}")
+        url = custom_url if custom_url.startswith(("http://", "https://")) else (spec["dmUrl"] if kind == "dm" else spec["commentUrl"])
+        try:
+            st = cdp.ensure_chrome(cfg, foreground=True)
+            async with cdp.CDPClient(st["ws_url"], cmd_timeout=15.0) as client:
+                tid = await client.create_tab(url, active=True)
+                await client.send("Target.activateTarget", {"targetId": tid})
+            db.log_event(conn, "运营", (spec["name"] if spec else pid), f"打开{'私信' if kind == 'dm' else '评论'}页", url)
+            return {"ok": True, "url": url, "transport": "cdp"}
+        except Exception as exc:
+            raise HTTPException(502, f"打开专用 Chrome 失败：{exc}") from exc
 
     @app.get("/api/ops/overview")
     def api_ops_overview() -> dict[str, Any]:
@@ -3136,6 +3255,10 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
     app.mount("/img", StaticFiles(directory=str(STATIC_DIR / "img")), name="img")
 
     @app.get("/")
+    @app.get("/ops")
+    @app.get("/ops/")
+    @app.get("/content")
+    @app.get("/content/")
     def index():
         return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-store"})
 

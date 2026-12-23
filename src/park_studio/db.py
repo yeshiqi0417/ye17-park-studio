@@ -351,6 +351,39 @@ CREATE TABLE IF NOT EXISTS episode_merges (
     group_id TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS dm_messages (
+    platform TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    sender_name TEXT NOT NULL DEFAULT '',
+    sender_handle TEXT NOT NULL DEFAULT '',
+    sender_bio TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL DEFAULT '',
+    context_summary TEXT NOT NULL DEFAULT '',
+    msg_ts INTEGER NOT NULL DEFAULT 0,
+    needs_reply INTEGER NOT NULL DEFAULT 1,
+    priority_tier TEXT NOT NULL DEFAULT 'A',
+    priority_reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    draft_reply TEXT NOT NULL DEFAULT '',
+    template_key TEXT NOT NULL DEFAULT 'dm_guide',
+    replied_text TEXT NOT NULL DEFAULT '',
+    replied_at TEXT DEFAULT NULL,
+    client_id INTEGER DEFAULT NULL,
+    url TEXT NOT NULL DEFAULT '',
+    collected_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (platform, thread_id, message_id)
+);
+
+CREATE TABLE IF NOT EXISTS ops_daily_digests (
+    day TEXT PRIMARY KEY,
+    summary_md TEXT NOT NULL DEFAULT '',
+    stats_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 

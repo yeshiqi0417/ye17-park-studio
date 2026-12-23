@@ -1166,3 +1166,951 @@ async def scan_douyin_comments_cdp(
         "blockedCaptcha": blocked_captcha,
         "overview": build_ops_overview(conn, cfg),
     }
+
+
+# ==================== 多平台聚合运营中枢（小红书 / 抖音 / 视频号 / X · 评论 + 私信） ====================
+
+OPS_PLATFORMS: tuple[dict[str, str], ...] = (
+    {
+        "id": "xhs",
+        "name": "小红书",
+        "commentUrl": "https://creator.xiaohongshu.com/comment/manage",
+        "dmUrl": "https://creator.xiaohongshu.com/im",
+    },
+    {
+        "id": "douyin",
+        "name": "抖音",
+        "commentUrl": DOUYIN_CREATOR_COMMENT_URL,
+        "dmUrl": "https://creator.douyin.com/creator-micro/data/following/chat",
+    },
+    {
+        "id": "channels",
+        "name": "视频号",
+        "commentUrl": "https://channels.weixin.qq.com/platform/comment",
+        "dmUrl": "https://channels.weixin.qq.com/platform/private_msg",
+    },
+    {
+        "id": "x",
+        "name": "X",
+        "commentUrl": "https://x.com/notifications/mentions",
+        "dmUrl": "https://x.com/messages",
+    },
+)
+OPS_PLATFORM_MAP: dict[str, dict[str, str]] = {p["id"]: p for p in OPS_PLATFORMS}
+
+_DM_NOISE_PAT = re.compile(
+    r"^(你好|您好|hi|hello|哈喽|在吗|谢谢|感谢|点赞|关注了|已关注|收到|好的|ok|👍+|🙏+|系统通知|官方消息|关注了你)$",
+    re.I,
+)
+_DM_SPAM_PAT = re.compile(r"(代运营|买粉|刷量|兼职日结|招代理|互粉互赞|加群领福利|推广合作vx)", re.I)
+
+
+def ensure_ops_hub_tables(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS dm_messages (
+            platform TEXT NOT NULL,
+            thread_id TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            sender_name TEXT NOT NULL DEFAULT '',
+            sender_handle TEXT NOT NULL DEFAULT '',
+            sender_bio TEXT NOT NULL DEFAULT '',
+            text TEXT NOT NULL DEFAULT '',
+            context_summary TEXT NOT NULL DEFAULT '',
+            msg_ts INTEGER NOT NULL DEFAULT 0,
+            needs_reply INTEGER NOT NULL DEFAULT 1,
+            priority_tier TEXT NOT NULL DEFAULT 'A',
+            priority_reason TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            draft_reply TEXT NOT NULL DEFAULT '',
+            template_key TEXT NOT NULL DEFAULT 'dm_guide',
+            replied_text TEXT NOT NULL DEFAULT '',
+            replied_at TEXT DEFAULT NULL,
+            client_id INTEGER DEFAULT NULL,
+            url TEXT NOT NULL DEFAULT '',
+            collected_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (platform, thread_id, message_id)
+        );
+        CREATE TABLE IF NOT EXISTS ops_daily_digests (
+            day TEXT PRIMARY KEY,
+            summary_md TEXT NOT NULL DEFAULT '',
+            stats_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+
+
+def classify_dm(sender_name: str, sender_bio: str, text: str) -> dict[str, Any]:
+    """对单条私信判断是否必须回复（needsReply）并做 Who x Signal 分级。"""
+    raw = (text or "").strip()
+    if not raw or _DM_SPAM_PAT.search(raw):
+        return {
+            "needsReply": False,
+            "tier": "C",
+            "score": 10,
+            "reason": "低优/推广消息",
+            "intentTag": "泛互动",
+            "templateKey": "direct_answer",
+            "draftReply": build_compliant_draft("泛互动", "direct_answer"),
+        }
+    tinfo = classify_boss_tier(sender_name, sender_bio, raw)
+    cls = classify_comment(raw)
+    is_noise = bool(_DM_NOISE_PAT.match(raw)) or len(raw) <= 2
+    needs = (not is_noise) or (tinfo["tier"] in ("S", "A")) or (cls["intent"] == "high_intent")
+    tier = tinfo["tier"]
+    if needs and tier == "C":
+        tier = "A" if cls["intent"] == "high_intent" else "B"
+    reason_parts = [p for p in (tinfo["reason"] if tinfo["reason"] != "普通口令/互动" else "", cls["tag"] if cls["tag"] != "泛互动" else "") if p]
+    reason = " · ".join(reason_parts) or ("直接私信提问" if needs else "简短寒暄")
+    score = max(int(tinfo["bossScore"]), int(cls["score"]), 78 if needs else 20)
+    tkey = cls.get("templateKey") or "direct_answer"
+    return {
+        "needsReply": bool(needs),
+        "tier": tier,
+        "score": min(100, score),
+        "reason": reason,
+        "intentTag": cls["tag"] if cls["tag"] != "泛互动" else "私信消息",
+        "templateKey": tkey,
+        "draftReply": build_compliant_draft(cls["tag"], tkey),
+    }
+
+
+def comment_needs_reply(
+    *,
+    status: str,
+    intent: str,
+    intent_score: int,
+    lead_tier: str,
+    replied_text: str = "",
+) -> bool:
+    """默认只把明确值得人工回复的评论推到眼前（S/A 真老板、高意向、痛点提问）；普通评论留在「展开全部」。"""
+    if replied_text or status in ("replied", "converted", "ignored"):
+        return False
+    if lead_tier in ("S", "A"):
+        return True
+    if intent in ("high_intent", "question") or int(intent_score or 0) >= 65:
+        return True
+    return False
+
+
+def upsert_platform_comments(conn: sqlite3.Connection, platform: str, rows: list[dict[str, Any]]) -> dict[str, int]:
+    """统一将任意平台的真实评论增量写入 comment_leads。"""
+    pid = (platform or "douyin").strip().lower()
+    now_iso = db.now_iso()
+    saved = 0
+    needs_new = 0
+    for item in rows:
+        wid = str(item.get("work_id") or item.get("workId") or pid).strip() or pid
+        cid = str(item.get("comment_id") or item.get("commentId") or "").strip()
+        text = str(item.get("text") or "").strip()
+        if not cid or not text:
+            continue
+        wtitle = str(item.get("work_title") or item.get("workTitle") or "").strip()
+        author = str(item.get("author_name") or item.get("authorName") or "用户").strip()
+        bio = str(item.get("author_bio") or item.get("authorBio") or "").replace("\n", " ").strip()
+        ip_lbl = str(item.get("ip_label") or item.get("ipLabel") or "").strip()
+        digg = int(item.get("digg_count") or item.get("diggCount") or 0)
+        rcnt = int(item.get("reply_count") or item.get("replyCount") or 0)
+        ts = int(item.get("comment_ts") or item.get("commentTs") or 0)
+
+        cls = classify_comment(text)
+        tinfo = classify_boss_tier(author, bio, text, digg_count=digg)
+        tkey = str(cls.get("templateKey") or "dm_guide")
+        draft = build_compliant_draft(str(cls.get("tag") or ""), tkey)
+
+        ex = conn.execute(
+            "SELECT status FROM comment_leads WHERE platform=? AND work_id=? AND comment_id=?",
+            (pid, wid, cid),
+        ).fetchone()
+        if ex:
+            conn.execute(
+                """UPDATE comment_leads
+                   SET work_title=CASE WHEN ?!='' THEN ? ELSE work_title END,
+                       author_name=?, author_bio=CASE WHEN ?!='' THEN ? ELSE author_bio END,
+                       ip_label=CASE WHEN ?!='' THEN ? ELSE ip_label END,
+                       lead_tier=?, text=?, digg_count=?, reply_count=?, comment_ts=?,
+                       intent=?, intent_tag=?, intent_score=?, updated_at=?
+                   WHERE platform=? AND work_id=? AND comment_id=?""",
+                (wtitle, wtitle, author, bio, bio, ip_lbl, ip_lbl, tinfo["tier"], text, digg, rcnt, ts, cls["intent"], cls["tag"], cls["score"], now_iso, pid, wid, cid),
+            )
+        else:
+            conn.execute(
+                """INSERT INTO comment_leads(
+                     platform, work_id, comment_id, work_title, author_name, author_bio, ip_label, lead_tier,
+                     text, digg_count, reply_count, comment_ts, intent, intent_tag, intent_score,
+                     status, draft_reply, template_key, replied_text, replied_at, client_id, topic_id, collected_at, updated_at
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending', ?, ?, '', NULL, NULL, NULL, ?, ?)""",
+                (pid, wid, cid, wtitle, author, bio, ip_lbl, tinfo["tier"], text, digg, rcnt, ts, cls["intent"], cls["tag"], cls["score"], draft, tkey, now_iso, now_iso),
+            )
+            if comment_needs_reply(status="pending", intent=cls["intent"], intent_score=cls["score"], lead_tier=tinfo["tier"]):
+                needs_new += 1
+        saved += 1
+    conn.commit()
+    return {"saved": saved, "needsNew": needs_new}
+
+
+def upsert_dm_messages(conn: sqlite3.Connection, platform: str, rows: list[dict[str, Any]]) -> dict[str, int]:
+    """统一将任意平台的真实私信增量写入 dm_messages。"""
+    ensure_ops_hub_tables(conn)
+    pid = (platform or "douyin").strip().lower()
+    now_iso = db.now_iso()
+    saved = 0
+    needs_new = 0
+    for item in rows:
+        tid = str(item.get("thread_id") or item.get("threadId") or "").strip()
+        mid = str(item.get("message_id") or item.get("messageId") or "").strip()
+        text = str(item.get("text") or "").strip()
+        if not tid or not mid or not text:
+            continue
+        sender = str(item.get("sender_name") or item.get("senderName") or "私信用户").strip()
+        handle = str(item.get("sender_handle") or item.get("senderHandle") or "").strip()
+        bio = str(item.get("sender_bio") or item.get("senderBio") or "").replace("\n", " ").strip()
+        ctx = str(item.get("context_summary") or item.get("contextSummary") or "").strip()
+        ts = int(item.get("msg_ts") or item.get("msgTs") or 0)
+        url = str(item.get("url") or "").strip()
+
+        dm_cls = classify_dm(sender, bio, text)
+        ex = conn.execute(
+            "SELECT status FROM dm_messages WHERE platform=? AND thread_id=? AND message_id=?",
+            (pid, tid, mid),
+        ).fetchone()
+        if ex:
+            conn.execute(
+                """UPDATE dm_messages
+                   SET sender_name=?, sender_handle=CASE WHEN ?!='' THEN ? ELSE sender_handle END,
+                       sender_bio=CASE WHEN ?!='' THEN ? ELSE sender_bio END,
+                       text=?, context_summary=?, msg_ts=?, needs_reply=?, priority_tier=?, priority_reason=?,
+                       url=CASE WHEN ?!='' THEN ? ELSE url END, updated_at=?
+                   WHERE platform=? AND thread_id=? AND message_id=?""",
+                (
+                    sender, handle, handle, bio, bio, text, ctx, ts,
+                    1 if dm_cls["needsReply"] else 0, dm_cls["tier"], dm_cls["reason"],
+                    url, url, now_iso, pid, tid, mid,
+                ),
+            )
+        else:
+            conn.execute(
+                """INSERT INTO dm_messages(
+                     platform, thread_id, message_id, sender_name, sender_handle, sender_bio,
+                     text, context_summary, msg_ts, needs_reply, priority_tier, priority_reason,
+                     status, draft_reply, template_key, replied_text, replied_at, client_id, url, collected_at, updated_at
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'pending', ?, ?, '', NULL, NULL, ?, ?, ?)""",
+                (
+                    pid, tid, mid, sender, handle, bio, text, ctx, ts,
+                    1 if dm_cls["needsReply"] else 0, dm_cls["tier"], dm_cls["reason"],
+                    dm_cls["draftReply"], dm_cls["templateKey"], url, now_iso, now_iso,
+                ),
+            )
+            if dm_cls["needsReply"]:
+                needs_new += 1
+        saved += 1
+    conn.commit()
+    return {"saved": saved, "needsNew": needs_new}
+
+
+def build_ops_hub(conn: sqlite3.Connection, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """构建简洁版 4 平台聚合运营面板数据（默认只推需要回复的评论+私信，可一键展开全部）。"""
+    ensure_ops_hub_tables(conn)
+    plat_status_rows = {
+        str(r["platform"]): dict(r)
+        for r in conn.execute("SELECT platform, state, detail, disabled, checked_at FROM platform_status").fetchall()
+    }
+    sync_rows = {
+        str(r["platform"]): dict(r)
+        for r in conn.execute("SELECT platform, status, count, error_msg, last_success_at FROM platform_sync_state WHERE kind='ops'").fetchall()
+    }
+
+    plat_buckets: dict[str, dict[str, Any]] = {}
+    for spec in OPS_PLATFORMS:
+        pid = spec["id"]
+        ps = plat_status_rows.get(pid) or {}
+        ss = sync_rows.get(pid) or {}
+        st_val = str(ps.get("state") or "unconnected")
+        plat_buckets[pid] = {
+            "id": pid,
+            "name": spec["name"],
+            "commentUrl": spec["commentUrl"],
+            "dmUrl": spec["dmUrl"],
+            "loginState": st_val,
+            "loginDetail": str(ps.get("detail") or "未检查"),
+            "checkedAt": str(ps.get("checked_at") or ""),
+            "lastSyncAt": str(ss.get("last_success_at") or ""),
+            "lastSyncStatus": str(ss.get("status") or "never"),
+            "lastSyncError": str(ss.get("error_msg") or ""),
+            "needsReplyCount": 0,
+            "needsReplyDms": 0,
+            "needsReplyComments": 0,
+            "totalAll": 0,
+            "totalDms": 0,
+            "totalComments": 0,
+        }
+
+    items: list[dict[str, Any]] = []
+    s_boss_cnt = 0
+    a_boss_cnt = 0
+    replied_cnt = 0
+
+    # 1. 四平台私信（dm_messages）
+    dm_rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM dm_messages WHERE platform IN ('xhs','douyin','channels','x') ORDER BY msg_ts DESC, updated_at DESC LIMIT 300"
+        ).fetchall()
+    ]
+    for r in dm_rows:
+        pid = str(r["platform"])
+        if pid not in plat_buckets:
+            continue
+        pb = plat_buckets[pid]
+        pb["totalAll"] += 1
+        pb["totalDms"] += 1
+        status = str(r["status"] or "pending")
+        replied_text = str(r["replied_text"] or "")
+        is_done = bool(replied_text or status in ("replied", "converted", "ignored"))
+        if replied_text or status in ("replied", "converted"):
+            replied_cnt += 1
+        needs = bool(int(r["needs_reply"] or 0)) and not is_done
+        if needs:
+            pb["needsReplyCount"] += 1
+            pb["needsReplyDms"] += 1
+        tier = str(r["priority_tier"] or ("A" if needs else "C"))
+        if tier == "S" and not is_done:
+            s_boss_cnt += 1
+        elif tier == "A" and not is_done:
+            a_boss_cnt += 1
+        draft = str(r["draft_reply"] or "")
+        items.append({
+            "uid": f"dm:{pid}:{r['thread_id']}:{r['message_id']}",
+            "kind": "dm",
+            "platform": pid,
+            "platformName": pb["name"],
+            "containerId": str(r["thread_id"]),
+            "itemId": str(r["message_id"]),
+            "authorName": str(r["sender_name"] or "私信用户"),
+            "authorHandle": str(r["sender_handle"] or ""),
+            "authorBio": str(r["sender_bio"] or ""),
+            "ipLabel": "",
+            "sourceTitle": str(r["context_summary"] or "私信对话"),
+            "text": str(r["text"] or ""),
+            "ts": int(r["msg_ts"] or 0),
+            "diggCount": 0,
+            "needsReply": needs,
+            "tier": tier,
+            "tierReason": str(r["priority_reason"] or "直接私信"),
+            "priorityScore": (100 if tier == "S" else (85 if tier == "A" else (65 if needs else 20))) + 10,
+            "intentTag": "私信",
+            "status": status,
+            "draftReply": draft,
+            "templateKey": str(r["template_key"] or "dm_guide"),
+            "repliedText": replied_text,
+            "repliedAt": str(r["replied_at"] or ""),
+            "clientId": r["client_id"],
+            "openUrl": str(r["url"] or pb["dmUrl"]),
+            "compliance": check_reply_compliance(draft),
+        })
+
+    # 2. 四平台评论（comment_leads）
+    cm_rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM comment_leads WHERE platform IN ('xhs','douyin','channels','x') ORDER BY comment_ts DESC, updated_at DESC LIMIT 400"
+        ).fetchall()
+    ]
+    for r in cm_rows:
+        pid = str(r["platform"] or "douyin")
+        if pid not in plat_buckets:
+            continue
+        pb = plat_buckets[pid]
+        pb["totalAll"] += 1
+        pb["totalComments"] += 1
+        status = str(r["status"] or "pending")
+        replied_text = str(r["replied_text"] or "")
+        if replied_text or status in ("replied", "converted"):
+            replied_cnt += 1
+        author_bio = str(r.get("author_bio") or "")
+        ip_label = str(r.get("ip_label") or "")
+        tinfo = classify_boss_tier(
+            str(r.get("author_name") or ""),
+            author_bio,
+            str(r.get("text") or ""),
+            digg_count=int(r.get("digg_count") or 0),
+        )
+        tier = str(r.get("lead_tier") or "") or tinfo["tier"]
+        needs = comment_needs_reply(
+            status=status,
+            intent=str(r.get("intent") or "general"),
+            intent_score=int(r.get("intent_score") or 0),
+            lead_tier=tier,
+            replied_text=replied_text,
+        )
+        if needs:
+            pb["needsReplyCount"] += 1
+            pb["needsReplyComments"] += 1
+            if tier == "S":
+                s_boss_cnt += 1
+            elif tier == "A":
+                a_boss_cnt += 1
+        draft = str(r.get("draft_reply") or "")
+        items.append({
+            "uid": f"comment:{pid}:{r['work_id']}:{r['comment_id']}",
+            "kind": "comment",
+            "platform": pid,
+            "platformName": pb["name"],
+            "containerId": str(r["work_id"]),
+            "itemId": str(r["comment_id"]),
+            "authorName": str(r.get("author_name") or "用户"),
+            "authorHandle": "",
+            "authorBio": author_bio,
+            "ipLabel": ip_label,
+            "sourceTitle": str(r.get("work_title") or r["work_id"] or ""),
+            "text": str(r.get("text") or ""),
+            "ts": int(r.get("comment_ts") or 0),
+            "diggCount": int(r.get("digg_count") or 0),
+            "needsReply": needs,
+            "tier": tier,
+            "tierReason": tinfo["reason"],
+            "priorityScore": max(int(tinfo["bossScore"]), int(r.get("intent_score") or 0)),
+            "intentTag": str(r.get("intent_tag") or "泛互动"),
+            "status": status,
+            "draftReply": draft,
+            "templateKey": str(r.get("template_key") or "dm_guide"),
+            "repliedText": replied_text,
+            "repliedAt": str(r.get("replied_at") or ""),
+            "clientId": r.get("client_id"),
+            "openUrl": pb["commentUrl"],
+            "compliance": check_reply_compliance(draft),
+        })
+
+    # 排序：必须回复优先 → 私信略高于评论 → 分值高的 S/A 优先 → 最新优先
+    items.sort(
+        key=lambda x: (
+            1 if x["needsReply"] else 0,
+            1 if x["status"] == "pending" else 0,
+            1 if x["kind"] == "dm" else 0,
+            int(x["priorityScore"]),
+            int(x["ts"]),
+        ),
+        reverse=True,
+    )
+
+    needs_total = sum(p["needsReplyCount"] for p in plat_buckets.values())
+    needs_dms = sum(p["needsReplyDms"] for p in plat_buckets.values())
+    needs_comments = sum(p["needsReplyComments"] for p in plat_buckets.values())
+    total_all = sum(p["totalAll"] for p in plat_buckets.values())
+    total_dms = sum(p["totalDms"] for p in plat_buckets.values())
+    total_comments = sum(p["totalComments"] for p in plat_buckets.values())
+
+    last_sync_row = conn.execute("SELECT v FROM kv WHERE k='ops_hub_last_sync'").fetchone()
+    last_sync = str(last_sync_row["v"]) if last_sync_row else ""
+    if not last_sync:
+        old_sync = conn.execute("SELECT v FROM kv WHERE k='ops_last_comment_sync'").fetchone()
+        last_sync = str(old_sync["v"]) if old_sync else ""
+
+    if needs_total > 0:
+        headline = f"当前有 {needs_total} 条需要你回复（{needs_dms} 条私信 · {needs_comments} 条高意向/提问评论），其余 {max(0, total_all - needs_total)} 条已折叠。"
+    elif total_all > 0:
+        headline = f"必须回复的队列已清空 ✓（库内共 {total_all} 条历史互动，有空可点「展开全部」浏览）。"
+    else:
+        headline = "4 个平台尚无同步记录，点击「一键同步 4 平台」即可只读拉取近期评论与私信。"
+
+    return {
+        "platforms": [plat_buckets[p["id"]] for p in OPS_PLATFORMS],
+        "summary": {
+            "needsReplyTotal": needs_total,
+            "needsReplyDms": needs_dms,
+            "needsReplyComments": needs_comments,
+            "totalAll": total_all,
+            "totalDms": total_dms,
+            "totalComments": total_comments,
+            "sBossCount": s_boss_cnt,
+            "aBossCount": a_boss_cnt,
+            "repliedCount": replied_cnt,
+            "headline": headline,
+            "lastSyncAt": last_sync,
+        },
+        "items": items[:320],
+        "templates": list(REPLY_TEMPLATES.values()),
+    }
+
+
+def mark_ops_item_replied(
+    conn: sqlite3.Connection,
+    *,
+    kind: str,
+    platform: str,
+    container_id: str,
+    item_id: str,
+    text: str,
+    template_key: str = "custom",
+) -> dict[str, Any]:
+    ensure_ops_hub_tables(conn)
+    clean = (text or "").strip()
+    if not clean:
+        raise ValueError("回复内容不能为空")
+    comp = check_reply_compliance(clean)
+    if not comp["safe"]:
+        raise ValueError(f"合规拦截：{'；'.join(comp['warnings'])}")
+    now_iso = db.now_iso()
+    pid = (platform or "douyin").strip().lower()
+    if kind == "dm":
+        conn.execute(
+            """UPDATE dm_messages
+               SET status=CASE WHEN status='converted' THEN 'converted' ELSE 'replied' END,
+                   draft_reply=?, template_key=?, replied_text=?, replied_at=?, updated_at=?
+               WHERE platform=? AND thread_id=? AND message_id=?""",
+            (clean, template_key or "custom", clean, now_iso, now_iso, pid, str(container_id), str(item_id)),
+        )
+    else:
+        conn.execute(
+            """UPDATE comment_leads
+               SET status=CASE WHEN status='converted' THEN 'converted' ELSE 'replied' END,
+                   draft_reply=?, template_key=?, replied_text=?, replied_at=?, updated_at=?
+               WHERE platform=? AND work_id=? AND comment_id=?""",
+            (clean, template_key or "custom", clean, now_iso, now_iso, pid, str(container_id), str(item_id)),
+        )
+    pname = (OPS_PLATFORM_MAP.get(pid) or {}).get("name") or pid
+    db.log_event(conn, "运营", pname, f"登记已回{'私信' if kind == 'dm' else '评论'}", clean[:32])
+    conn.commit()
+    return {"ok": True, "hub": build_ops_hub(conn), "overview": build_ops_overview(conn)}
+
+
+def update_ops_item_status(
+    conn: sqlite3.Connection,
+    *,
+    kind: str,
+    platform: str,
+    container_id: str,
+    item_id: str,
+    status: str = "",
+    draft_reply: str | None = None,
+    template_key: str = "custom",
+) -> dict[str, Any]:
+    ensure_ops_hub_tables(conn)
+    now_iso = db.now_iso()
+    pid = (platform or "douyin").strip().lower()
+    table, c_col, i_col = (
+        ("dm_messages", "thread_id", "message_id")
+        if kind == "dm"
+        else ("comment_leads", "work_id", "comment_id")
+    )
+    if status in ("pending", "replied", "ignored", "converted"):
+        conn.execute(
+            f"UPDATE {table} SET status=?, updated_at=? WHERE platform=? AND {c_col}=? AND {i_col}=?",
+            (status, now_iso, pid, str(container_id), str(item_id)),
+        )
+    if isinstance(draft_reply, str):
+        conn.execute(
+            f"UPDATE {table} SET draft_reply=?, template_key=?, updated_at=? WHERE platform=? AND {c_col}=? AND {i_col}=?",
+            (draft_reply, str(template_key or "custom"), now_iso, pid, str(container_id), str(item_id)),
+        )
+    conn.commit()
+    return {"ok": True, "hub": build_ops_hub(conn), "overview": build_ops_overview(conn)}
+
+
+def convert_ops_item_to_client(
+    conn: sqlite3.Connection,
+    *,
+    kind: str,
+    platform: str,
+    container_id: str,
+    item_id: str,
+    niche: str = "",
+    amount: int = 0,
+    next_step: str = "私信跟进需求与方案",
+) -> dict[str, Any]:
+    ensure_ops_hub_tables(conn)
+    pid = (platform or "douyin").strip().lower()
+    pname = (OPS_PLATFORM_MAP.get(pid) or {}).get("name") or pid
+    if kind != "dm" and pid == "douyin":
+        res = convert_lead_to_client(
+            conn,
+            work_id=str(container_id),
+            comment_id=str(item_id),
+            niche=niche or f"{pname}潜客",
+            amount=amount,
+            next_step=next_step,
+        )
+        return {**res, "hub": build_ops_hub(conn)}
+
+    table, c_col, i_col = (
+        ("dm_messages", "thread_id", "message_id")
+        if kind == "dm"
+        else ("comment_leads", "work_id", "comment_id")
+    )
+    with conn:
+        row = conn.execute(
+            f"SELECT * FROM {table} WHERE platform=? AND {c_col}=? AND {i_col}=?",
+            (pid, str(container_id), str(item_id)),
+        ).fetchone()
+        if not row:
+            raise KeyError("未找到对应互动记录")
+        if row["client_id"]:
+            ex = conn.execute("SELECT * FROM clients WHERE id=?", (row["client_id"],)).fetchone()
+            if ex:
+                return {"ok": True, "alreadyExists": True, "client": dict(ex), "hub": build_ops_hub(conn)}
+        now_iso = db.now_iso()
+        author = str(row["sender_name"] if kind == "dm" else row["author_name"]) or f"{pname}用户"
+        title_ref = str(row["context_summary"] if kind == "dm" else row["work_title"])[:24] or ("私信对话" if kind == "dm" else str(container_id))
+        source = f"{pname}{'私信' if kind == 'dm' else '评论'} · {title_ref}"
+        note = f"原文：{str(row['text'])[:100]}"
+        cur = conn.execute(
+            "INSERT INTO clients(name, niche, stage, amount, source, next_step, note, created_at) VALUES (?,?,?,?,?,?,?,?)",
+            (author, niche or f"{pname}潜客", "新线索", int(amount), source, next_step, note, now_iso),
+        )
+        cid = int(cur.lastrowid)
+        conn.execute(
+            f"UPDATE {table} SET status='converted', client_id=?, updated_at=? WHERE platform=? AND {c_col}=? AND {i_col}=?",
+            (cid, now_iso, pid, str(container_id), str(item_id)),
+        )
+        conn.execute(
+            """INSERT OR IGNORE INTO client_origin(client_id, platform, work_id, title, comment_id, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (cid, pid, str(container_id), title_ref, str(item_id), now_iso),
+        )
+    db.log_event(conn, "运营", pname, f"{'私信' if kind == 'dm' else '评论'}入库线索", author)
+    conn.commit()
+    return {
+        "ok": True,
+        "client": {"id": cid, "name": author, "niche": niche or f"{pname}潜客", "stage": "新线索", "amount": int(amount), "source": source, "next": next_step, "note": note},
+        "hub": build_ops_hub(conn),
+    }
+
+
+async def _scan_dom_cards_cdp(
+    cfg: dict[str, Any],
+    *,
+    url: str,
+    login_hints: tuple[str, ...],
+    js_extract: str,
+    wait_s: float = 4.0,
+) -> dict[str, Any]:
+    """通用只读 CDP DOM 读取器（严禁写操作、遇到登录页或验证码立即停止并上报）。"""
+    import asyncio
+    from . import cdp
+
+    st = cdp.chrome_status(cfg)
+    if not st.get("online"):
+        st = cdp.ensure_chrome(cfg, foreground=False)
+
+    async def inspect(sid: str, _tid: str) -> dict[str, Any]:
+        await asyncio.sleep(wait_s)
+        href = str(await client.evaluate(sid, "location.href") or "").lower()
+        body_head = str(await client.evaluate(sid, "(document.body && document.body.innerText || '').slice(0, 800)") or "")
+        if any(h in href for h in login_hints):
+            return {"ok": False, "authExpired": True, "blockedCaptcha": False, "items": [], "error": "登录态已过期，请先去「系统」重新扫码"}
+        if re.search(r"请完成下列验证|安全验证|滑动拼图|captcha", body_head, re.I):
+            return {"ok": False, "authExpired": False, "blockedCaptcha": True, "items": [], "error": "触发平台安全验证，已自动停止"}
+        rows = await client.evaluate(sid, js_extract)
+        return {"ok": True, "authExpired": False, "blockedCaptcha": False, "items": rows if isinstance(rows, list) else [], "error": ""}
+
+    async with cdp.CDPClient(st["ws_url"], cmd_timeout=25.0) as client:
+        return await client.with_tab(url, inspect, wait_s=0.0)
+
+
+async def scan_ops_platform_cdp(
+    conn: sqlite3.Connection,
+    platform: str,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """按平台执行只读 CDP 评论 + 私信扫描（xhs / douyin / channels / x），零自动回复、零绕过验证码。"""
+    import hashlib as _hl
+
+    ensure_ops_hub_tables(conn)
+    cfg = cfg or config.load_config()
+    pid = (platform or "").strip().lower()
+    spec = OPS_PLATFORM_MAP.get(pid)
+    if not spec:
+        raise ValueError(f"不支持的运营平台：{platform}")
+
+    comments_saved = 0
+    dms_saved = 0
+    auth_expired = False
+    blocked_captcha = False
+    errors: list[str] = []
+
+    if pid == "douyin":
+        try:
+            dy_res = await scan_douyin_comments_cdp(conn, cfg, max_scrolls=22)
+            comments_saved += int(dy_res.get("scanned") or 0)
+            if dy_res.get("blockedCaptcha"):
+                blocked_captcha = True
+        except Exception as exc:
+            errors.append(f"抖音评论: {exc}")
+
+        dm_js = """(() => {
+          const out = [];
+          const items = document.querySelectorAll('[class*="conversation"], [class*="chat-item"], [class*="session"], li[role="listitem"]');
+          for (const el of Array.from(items).slice(0, 30)) {
+            const lines = (el.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
+            if (lines.length >= 2) {
+              out.push({ senderName: lines[0].slice(0, 40), text: lines.slice(1).join(' ').slice(0, 240) });
+            }
+          }
+          return out;
+        })()"""
+        try:
+            r_dm = await _scan_dom_cards_cdp(cfg, url=spec["dmUrl"], login_hints=("login", "passport"), js_extract=dm_js, wait_s=4.5)
+            if r_dm.get("authExpired"):
+                auth_expired = True
+            if r_dm.get("blockedCaptcha"):
+                blocked_captcha = True
+            if r_dm.get("items"):
+                now_ts = int(time.time())
+                norm = [
+                    {
+                        "thread_id": _hl.sha1(f"dy:{it['senderName']}".encode()).hexdigest()[:12],
+                        "message_id": _hl.sha1(f"dy:{it['senderName']}:{it['text']}".encode()).hexdigest()[:14],
+                        "sender_name": it["senderName"],
+                        "text": it["text"],
+                        "msg_ts": now_ts,
+                        "url": spec["dmUrl"],
+                    }
+                    for it in r_dm["items"]
+                    if it.get("senderName") and it.get("text")
+                ]
+                dms_saved += upsert_dm_messages(conn, "douyin", norm)["saved"]
+        except Exception as exc:
+            errors.append(f"抖音私信: {exc}")
+
+    elif pid == "xhs":
+        cm_js = """(() => {
+          const out = [];
+          const rows = document.querySelectorAll('[class*="comment-item"], [class*="commentItem"], .d-table-row, tr');
+          for (const el of Array.from(rows).slice(0, 35)) {
+            const lines = (el.innerText || '').split('\\n').map(s => s.trim()).filter(s => s && !/^(回复|删除|举报|置顶|点赞)$/.test(s));
+            if (lines.length >= 2) {
+              out.push({ authorName: lines[0].slice(0, 40), text: lines[1].slice(0, 280), workTitle: (lines[2] || '').slice(0, 60) });
+            }
+          }
+          return out;
+        })()"""
+        dm_js = """(() => {
+          const out = [];
+          const rows = document.querySelectorAll('[class*="conversation"], [class*="chat-item"], [class*="message-item"], [class*="session"]');
+          for (const el of Array.from(rows).slice(0, 30)) {
+            const lines = (el.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
+            if (lines.length >= 2) {
+              out.push({ senderName: lines[0].slice(0, 40), text: lines.slice(1).join(' ').slice(0, 240) });
+            }
+          }
+          return out;
+        })()"""
+        try:
+            r_cm = await _scan_dom_cards_cdp(cfg, url=spec["commentUrl"], login_hints=("/login",), js_extract=cm_js, wait_s=4.5)
+            if r_cm.get("authExpired"):
+                auth_expired = True
+            if r_cm.get("blockedCaptcha"):
+                blocked_captcha = True
+            if r_cm.get("items"):
+                now_ts = int(time.time())
+                norm = [
+                    {
+                        "work_id": _hl.sha1(f"xhs:{it.get('workTitle') or 'comment'}".encode()).hexdigest()[:12],
+                        "comment_id": _hl.sha1(f"xhs:{it['authorName']}:{it['text']}".encode()).hexdigest()[:14],
+                        "work_title": it.get("workTitle") or "小红书笔记",
+                        "author_name": it["authorName"],
+                        "text": it["text"],
+                        "comment_ts": now_ts,
+                    }
+                    for it in r_cm["items"]
+                    if it.get("authorName") and it.get("text")
+                ]
+                comments_saved += upsert_platform_comments(conn, "xhs", norm)["saved"]
+        except Exception as exc:
+            errors.append(f"小红书评论: {exc}")
+        if not auth_expired and not blocked_captcha:
+            try:
+                r_dm = await _scan_dom_cards_cdp(cfg, url=spec["dmUrl"], login_hints=("/login",), js_extract=dm_js, wait_s=4.0)
+                if r_dm.get("items"):
+                    now_ts = int(time.time())
+                    norm = [
+                        {
+                            "thread_id": _hl.sha1(f"xhs:{it['senderName']}".encode()).hexdigest()[:12],
+                            "message_id": _hl.sha1(f"xhs:{it['senderName']}:{it['text']}".encode()).hexdigest()[:14],
+                            "sender_name": it["senderName"],
+                            "text": it["text"],
+                            "msg_ts": now_ts,
+                            "url": spec["dmUrl"],
+                        }
+                        for it in r_dm["items"]
+                        if it.get("senderName") and it.get("text")
+                    ]
+                    dms_saved += upsert_dm_messages(conn, "xhs", norm)["saved"]
+            except Exception as exc:
+                errors.append(f"小红书私信: {exc}")
+
+    elif pid == "channels":
+        cm_js = """(() => {
+          const out = [];
+          const rows = document.querySelectorAll('.comment-item, [class*="comment_item"], [class*="comment-row"], .weui-desktop-table__bd tr');
+          for (const el of Array.from(rows).slice(0, 35)) {
+            const lines = (el.innerText || '').split('\\n').map(s => s.trim()).filter(s => s && !/^(回复|删除|精选|置顶)$/.test(s));
+            if (lines.length >= 2) {
+              out.push({ authorName: lines[0].slice(0, 40), text: lines[1].slice(0, 280), workTitle: (lines[2] || '').slice(0, 60) });
+            }
+          }
+          return out;
+        })()"""
+        dm_js = """(() => {
+          const out = [];
+          const rows = document.querySelectorAll('[class*="session"], [class*="msg-item"], [class*="chat_item"], .weui-desktop-list__item');
+          for (const el of Array.from(rows).slice(0, 30)) {
+            const lines = (el.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
+            if (lines.length >= 2) {
+              out.push({ senderName: lines[0].slice(0, 40), text: lines.slice(1).join(' ').slice(0, 240) });
+            }
+          }
+          return out;
+        })()"""
+        try:
+            r_cm = await _scan_dom_cards_cdp(cfg, url=spec["commentUrl"], login_hints=("/login",), js_extract=cm_js, wait_s=4.5)
+            if r_cm.get("authExpired"):
+                auth_expired = True
+            if r_cm.get("items"):
+                now_ts = int(time.time())
+                norm = [
+                    {
+                        "work_id": _hl.sha1(f"ch:{it.get('workTitle') or 'post'}".encode()).hexdigest()[:12],
+                        "comment_id": _hl.sha1(f"ch:{it['authorName']}:{it['text']}".encode()).hexdigest()[:14],
+                        "work_title": it.get("workTitle") or "视频号作品",
+                        "author_name": it["authorName"],
+                        "text": it["text"],
+                        "comment_ts": now_ts,
+                    }
+                    for it in r_cm["items"]
+                    if it.get("authorName") and it.get("text")
+                ]
+                comments_saved += upsert_platform_comments(conn, "channels", norm)["saved"]
+        except Exception as exc:
+            errors.append(f"视频号评论: {exc}")
+        if not auth_expired:
+            try:
+                r_dm = await _scan_dom_cards_cdp(cfg, url=spec["dmUrl"], login_hints=("/login",), js_extract=dm_js, wait_s=4.0)
+                if r_dm.get("authExpired"):
+                    auth_expired = True
+                if r_dm.get("items"):
+                    now_ts = int(time.time())
+                    norm = [
+                        {
+                            "thread_id": _hl.sha1(f"ch:{it['senderName']}".encode()).hexdigest()[:12],
+                            "message_id": _hl.sha1(f"ch:{it['senderName']}:{it['text']}".encode()).hexdigest()[:14],
+                            "sender_name": it["senderName"],
+                            "text": it["text"],
+                            "msg_ts": now_ts,
+                            "url": spec["dmUrl"],
+                        }
+                        for it in r_dm["items"]
+                        if it.get("senderName") and it.get("text")
+                    ]
+                    dms_saved += upsert_dm_messages(conn, "channels", norm)["saved"]
+            except Exception as exc:
+                errors.append(f"视频号私信: {exc}")
+
+    elif pid == "x":
+        cm_js = """(() => {
+          const out = [];
+          for (const art of Array.from(document.querySelectorAll('article[data-testid="tweet"]')).slice(0, 30)) {
+            const nameEl = art.querySelector('[data-testid="User-Name"]');
+            const txtEl = art.querySelector('[data-testid="tweetText"]');
+            const linkEl = art.querySelector('a[href*="/status/"]');
+            const author = (nameEl?.innerText || '').split('\\n')[0].trim();
+            const text = (txtEl?.innerText || '').trim();
+            const href = linkEl?.href || '';
+            if (author && text) out.push({ authorName: author.slice(0, 48), text: text.slice(0, 320), href });
+          }
+          return out;
+        })()"""
+        dm_js = """(() => {
+          const out = [];
+          for (const row of Array.from(document.querySelectorAll('[data-testid="conversation"]')).slice(0, 30)) {
+            const lines = (row.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
+            if (lines.length >= 2) {
+              out.push({ senderName: lines[0].slice(0, 48), text: lines.slice(1).join(' ').slice(0, 260) });
+            }
+          }
+          return out;
+        })()"""
+        try:
+            r_cm = await _scan_dom_cards_cdp(cfg, url=spec["commentUrl"], login_hints=("/i/flow/login", "/login"), js_extract=cm_js, wait_s=4.5)
+            if r_cm.get("authExpired"):
+                auth_expired = True
+            if r_cm.get("items"):
+                now_ts = int(time.time())
+                norm = []
+                for it in r_cm["items"]:
+                    m_st = re.search(r"/status/(\d+)", str(it.get("href") or ""))
+                    cid = m_st.group(1) if m_st else _hl.sha1(f"x:{it['authorName']}:{it['text']}".encode()).hexdigest()[:14]
+                    norm.append({
+                        "work_id": "x_mentions",
+                        "comment_id": cid,
+                        "work_title": "X 提及与回复",
+                        "author_name": it["authorName"],
+                        "text": it["text"],
+                        "comment_ts": now_ts,
+                    })
+                comments_saved += upsert_platform_comments(conn, "x", norm)["saved"]
+        except Exception as exc:
+            errors.append(f"X 提及: {exc}")
+        if not auth_expired:
+            try:
+                r_dm = await _scan_dom_cards_cdp(cfg, url=spec["dmUrl"], login_hints=("/i/flow/login", "/login"), js_extract=dm_js, wait_s=4.5)
+                if r_dm.get("authExpired"):
+                    auth_expired = True
+                if r_dm.get("items"):
+                    now_ts = int(time.time())
+                    norm = [
+                        {
+                            "thread_id": _hl.sha1(f"x:{it['senderName']}".encode()).hexdigest()[:12],
+                            "message_id": _hl.sha1(f"x:{it['senderName']}:{it['text']}".encode()).hexdigest()[:14],
+                            "sender_name": it["senderName"],
+                            "text": it["text"],
+                            "msg_ts": now_ts,
+                            "url": spec["dmUrl"],
+                        }
+                        for it in r_dm["items"]
+                        if it.get("senderName") and it.get("text")
+                    ]
+                    dms_saved += upsert_dm_messages(conn, "x", norm)["saved"]
+            except Exception as exc:
+                errors.append(f"X 私信: {exc}")
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    status_str = "warn" if (auth_expired or blocked_captcha or errors) else "ok"
+    err_msg = "登录已过期，请重新扫码" if auth_expired else ("触发验证码已暂停" if blocked_captcha else "；".join(errors)[:160])
+    conn.execute(
+        """INSERT INTO platform_sync_state(platform, kind, status, count, error_msg, last_attempt_at, last_success_at)
+           VALUES (?, 'ops', ?, ?, ?, ?, ?)
+           ON CONFLICT(platform, kind) DO UPDATE SET
+             status=excluded.status, count=excluded.count, error_msg=excluded.error_msg,
+             last_attempt_at=excluded.last_attempt_at,
+             last_success_at=CASE WHEN excluded.status='ok' THEN excluded.last_success_at ELSE platform_sync_state.last_success_at END""",
+        (pid, status_str, comments_saved + dms_saved, err_msg, now_str, now_str),
+    )
+    conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES ('ops_hub_last_sync', ?)", (now_str,))
+    db.log_event(conn, "运营", spec["name"], "同步评论与私信", f"评论 {comments_saved} · 私信 {dms_saved}" + (f" · {err_msg}" if err_msg else ""))
+    conn.commit()
+    return {
+        "ok": not auth_expired and not blocked_captcha,
+        "platform": pid,
+        "commentsScanned": comments_saved,
+        "dmsScanned": dms_saved,
+        "authExpired": auth_expired,
+        "blockedCaptcha": blocked_captcha,
+        "error": err_msg,
+        "hub": build_ops_hub(conn, cfg),
+    }
+
+
+async def scan_all_ops_cdp(conn: sqlite3.Connection, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    results = []
+    for spec in OPS_PLATFORMS:
+        res = await scan_ops_platform_cdp(conn, spec["id"], cfg=cfg)
+        results.append({k: v for k, v in res.items() if k != "hub"})
+    return {
+        "ok": True,
+        "results": results,
+        "hub": build_ops_hub(conn, cfg),
+    }

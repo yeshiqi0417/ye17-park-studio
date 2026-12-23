@@ -178,6 +178,12 @@ def main() -> None:
     parser.add_argument("subarg2", nargs="?", default="")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8792)
+    parser.add_argument(
+        "--mode",
+        default="",
+        choices=["", "full", "ops", "content"],
+        help="部署模式：full（全功能）| ops（纯运营：4平台评论与私信聚合）| content（纯内容：选题剪辑发布）",
+    )
     parser.add_argument("--dir", default=str(STATIC_DIR))
     parser.add_argument("--with-lite", action="store_true", help="cloud 模式下同时托管隔离版 /lite 公测界面")
     args = parser.parse_args()
@@ -228,11 +234,17 @@ def main() -> None:
         )
         raise SystemExit(1)
 
+    import os
     import uvicorn
+    from . import config as _cfg
     from .app import create_app
 
+    if args.mode:
+        os.environ["PARK_STUDIO_MODE"] = args.mode
+    active_mode = _cfg.resolve_app_mode(_cfg.load_config())
     app = create_app()
-    print(f"Park Studio FastAPI 服务已启动：http://{args.host}:{args.port}", flush=True)
+    entry_suffix = "/ops" if active_mode == "ops" else ("/content" if active_mode == "content" else "")
+    print(f"Park Studio FastAPI 服务已启动（mode={active_mode}）：http://{args.host}:{args.port}{entry_suffix}", flush=True)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 

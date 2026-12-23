@@ -257,22 +257,86 @@
     PS.toast(cur === 'dark' ? '已切换深色模式' : '已切换浅色模式');
   };
 
-  // 六大顶层悬浮玻璃胶囊 Tab：[ 今天 | 选题 | 剪辑 | 发布 | 自动获客 | 经营 ] + 右上角常驻 CEO (Loop Designer)
-  const WS_LIST = [
-    { key: 'today',    name: '今天',     icon: 'dashboard', def: '#today' },
-    { key: 'topic',    name: '选题',     icon: 'star',      def: '#source' },
-    { key: 'cut',      name: '剪辑',     icon: 'film',      def: '#cut' },
-    { key: 'publish',  name: '发布',     icon: 'send',      def: '#pub-confirm' },
-    { key: 'ops',      name: '自动获客', icon: 'users',     def: '#ops' },
-    { key: 'business', name: '经营',     icon: 'chart',     def: '#business' },
-  ];
+  // 顶层部署模式：full（全功能）| content（纯内容生产与发布）| ops（纯运营：4平台聚合评论与私信）
+  PS.getAppMode = function () {
+    const p = (location.pathname || '/').replace(/\/+$/, '') || '/';
+    if (p === '/ops') return 'ops';
+    if (p === '/content') return 'content';
+    const raw = String(PS.S.appMode || PS.S.settings?.appMode || 'full').toLowerCase();
+    return ['full', 'ops', 'content'].includes(raw) ? raw : 'full';
+  };
+
+  PS.setAppMode = async function (mode) {
+    if (!['full', 'ops', 'content'].includes(mode)) return;
+    try {
+      const r = await PS.api('POST', '/api/mode', { mode });
+      PS.S.appMode = r.appMode || mode;
+      if (r.config) PS.S.settings = { ...PS.S.settings, ...r.config };
+    } catch (_) {
+      PS.S.appMode = mode;
+      PS.S.settings.appMode = mode;
+    }
+    PS.save();
+    PS.rebuildChrome();
+    const nextPath = mode === 'ops' ? '/ops' : (mode === 'content' ? '/content' : '/');
+    const nextHash = mode === 'ops' ? '#ops' : '#today';
+    try { history.replaceState(null, '', nextPath + nextHash); } catch (_) { location.hash = nextHash; }
+    PS.route();
+    const labels = { full: 'Full 完整模式', ops: 'OPS 纯运营模式', content: 'Content 纯内容模式' };
+    PS.toast(`已切换至 ${labels[mode]} ✓`, 'good');
+  };
+
+  function wsListForMode(mode) {
+    if (mode === 'ops') {
+      return [
+        { key: 'ops',          name: '总览',   icon: 'dashboard', def: '#ops' },
+        { key: 'ops-xhs',      name: '小红书', icon: 'star',      def: '#ops/xhs' },
+        { key: 'ops-douyin',   name: '抖音',   icon: 'film',      def: '#ops/douyin' },
+        { key: 'ops-channels', name: '视频号', icon: 'send',      def: '#ops/channels' },
+        { key: 'ops-x',        name: 'X',      icon: 'globe',     def: '#ops/x' },
+      ];
+    }
+    if (mode === 'content') {
+      return [
+        { key: 'today',    name: '今天', icon: 'dashboard', def: '#today' },
+        { key: 'topic',    name: '选题', icon: 'star',      def: '#source' },
+        { key: 'cut',      name: '剪辑', icon: 'film',      def: '#cut' },
+        { key: 'publish',  name: '发布', icon: 'send',      def: '#pub-confirm' },
+        { key: 'review',   name: '复盘', icon: 'chart',     def: '#review' },
+      ];
+    }
+    return [
+      { key: 'today',    name: '今天', icon: 'dashboard', def: '#today' },
+      { key: 'topic',    name: '选题', icon: 'star',      def: '#source' },
+      { key: 'cut',      name: '剪辑', icon: 'film',      def: '#cut' },
+      { key: 'publish',  name: '发布', icon: 'send',      def: '#pub-confirm' },
+      { key: 'ops',      name: '运营', icon: 'users',     def: '#ops' },
+      { key: 'business', name: '经营', icon: 'chart',     def: '#business' },
+    ];
+  }
 
   function wsOf(active) {
+    const mode = PS.getAppMode();
+    if (mode === 'ops') {
+      if (['ops-xhs', 'ops-douyin', 'ops-channels', 'ops-x'].includes(active)) return active;
+      if (['ops', 'ops-avatar', 'clients'].includes(active)) return 'ops';
+      if (['ceo', 'wendy'].includes(active)) return 'ceo';
+      return 'sys';
+    }
+    if (mode === 'content') {
+      if (['today'].includes(active)) return 'today';
+      if (['source', 'feed', 'chai', 'pool', 'write', 'audit', 'scripts', 'done'].includes(active)) return 'topic';
+      if (['cut-todo', 'cut', 'cut-done', 'materials'].includes(active)) return 'cut';
+      if (['pub-todo', 'pub-pack', 'pub-confirm', 'pub-sent'].includes(active)) return 'publish';
+      if (['review', 'conversion', 'dashboard', 'home', 'pipeline'].includes(active)) return 'review';
+      if (['ceo', 'wendy'].includes(active)) return 'ceo';
+      return 'today';
+    }
     if (['today'].includes(active)) return 'today';
     if (['source', 'feed', 'chai', 'pool', 'write', 'audit', 'scripts', 'done'].includes(active)) return 'topic';
     if (['cut-todo', 'cut', 'cut-done', 'materials'].includes(active)) return 'cut';
     if (['pub-todo', 'pub-pack', 'pub-confirm', 'pub-sent'].includes(active)) return 'publish';
-    if (['ops', 'ops-avatar', 'clients'].includes(active)) return 'ops';
+    if (['ops', 'ops-xhs', 'ops-douyin', 'ops-channels', 'ops-x', 'ops-avatar', 'clients'].includes(active)) return 'ops';
     if (['business', 'dashboard', 'home', 'pipeline', 'review', 'conversion'].includes(active)) return 'business';
     if (['ceo', 'wendy'].includes(active)) return 'ceo';
     return 'today';
@@ -356,12 +420,13 @@
         { id: 'conversion', label: '转化归因',            href: '#conversion', on: active === 'conversion' },
       ];
     }
-    if (ws === 'ops') {
-      const pendingHi = Number(PS.S.opsOverview?.funnel?.highIntentPending || 0);
+    if (['ops', 'ops-xhs', 'ops-douyin', 'ops-channels', 'ops-x'].includes(ws)) {
+      if (PS.getAppMode() === 'ops') return [];
+      const needN = Number(PS.S.opsHub?.summary?.needsReplyTotal ?? PS.S.opsOverview?.funnel?.highIntentPending ?? 0);
       return [
-        { id: 'ops',        label: '评论雷达 · 转化漏斗', href: '#ops',        on: active === 'ops', count: pendingHi ? `${pendingHi} 待承接` : '', hot: !!pendingHi },
-        { id: 'ops-avatar', label: 'AI 分身控制台',       href: '#ops-avatar', on: active === 'ops-avatar' },
-        { id: 'clients',    label: '咨询客户 CRM',        href: '#clients',    on: active === 'clients', count: clientN || '' },
+        { id: 'ops',        label: '聚合收件箱',     href: '#ops',        on: ['ops', 'ops-xhs', 'ops-douyin', 'ops-channels', 'ops-x'].includes(active), count: needN ? `${needN} 待回复` : '', hot: !!needN },
+        { id: 'ops-avatar', label: 'AI 分身控制台',  href: '#ops-avatar', on: active === 'ops-avatar' },
+        { id: 'clients',    label: '咨询客户 CRM',   href: '#clients',    on: active === 'clients', count: clientN || '' },
       ];
     }
     return [
@@ -507,27 +572,34 @@
   }
 
   let chromeMounted = false;
+  let chromeMode = '';
   let lastWsKey = '';
 
   PS.rebuildChrome = function () {
     chromeMounted = false;
+    chromeMode = '';
     lastWsKey = '';
   };
 
   function ensureChrome() {
-    if (chromeMounted && document.getElementById('chromeTop')) return;
+    const mode = PS.getAppMode();
+    if (chromeMounted && chromeMode === mode && document.getElementById('chromeTop')) return;
     chromeMounted = true;
+    chromeMode = mode;
+    const wsList = wsListForMode(mode);
+    const brandHref = mode === 'ops' ? '#ops' : '#today';
+    const modeTag = mode === 'ops' ? 'OPS' : (mode === 'content' ? 'Content' : '');
     document.getElementById('app').innerHTML = `
       <div class="app">
         <nav class="daily-nav">
-          <a class="daily-logo" href="#today"><img width="26" height="26" src="/img/park-avatar.webp" alt="">Park Studio</a>
+          <a class="daily-logo" href="${brandHref}"><img width="26" height="26" src="/img/park-avatar.webp" alt="">Park Studio</a>
           <div><a href="#today">今天</a><a href="#wendy">Wendy</a><a href="#business">经营</a><a href="#dashboard">工作台 ↗</a></div>
           <button id="dailyTheme" title="切换深浅色" aria-label="切换深浅色">◐</button>
         </nav>
         <header class="top-dock" id="chromeTop">
           <div class="top-dock-row">
             <div class="top-left">
-              <a class="lg-brand lg-island" href="#today" title="Park Studio · Open-Source Creator OS">
+              <a class="lg-brand lg-island" href="${brandHref}" title="Park Studio · Open-Source Creator OS">
                 <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
                   <rect x="2" y="2" width="28" height="28" rx="8" fill="var(--cta-bg)"/>
                   <rect x="8.5" y="8.5" width="6" height="6" rx="1.8" fill="var(--cta-ink)"/>
@@ -535,20 +607,25 @@
                   <rect x="8.5" y="17.5" width="6" height="6" rx="1.8" fill="var(--cta-ink)" fill-opacity=".42"/>
                   <rect x="17.5" y="17.5" width="6" height="6" rx="1.8" fill="var(--cta-ink)" fill-opacity=".82"/>
                 </svg>
-                <b>Park Studio</b>
+                <b>Park Studio</b>${modeTag ? `<span class="mode-badge">${modeTag}</span>` : ''}
               </a>
             </div>
 
             <nav class="top-center" aria-label="主工作台">
               <div class="lg-pill" id="mainPill" role="tablist">
                 <span class="lg-thumb" id="mainThumb" aria-hidden="true"></span>
-                ${WS_LIST.map(w => `<button type="button" class="lg-tab" role="tab" data-ws="${w.key}">
+                ${wsList.map(w => `<button type="button" class="lg-tab" role="tab" data-ws="${w.key}">
                   ${PS.icon(w.icon)}<span>${w.name}</span><span class="tab-dot" data-badge="${w.key}" hidden></span>
                 </button>`).join('')}
               </div>
             </nav>
 
             <div class="top-right">
+              <div class="mode-seg lg-island" role="group" aria-label="部署模式切换" title="切换 Full / Content Only / OPS Only 模式">
+                <button type="button" data-set-mode="full" class="${mode === 'full' ? 'on' : ''}">Full</button>
+                <button type="button" data-set-mode="content" class="${mode === 'content' ? 'on' : ''}">Content</button>
+                <button type="button" data-set-mode="ops" class="${mode === 'ops' ? 'on' : ''}">OPS</button>
+              </div>
               <a class="lg-btn lg-island ceo-pill-btn" id="ceoNavBtn" href="#ceo" title="CEO（Loop Designer）· Objective Function、Chain of Evals、三类资源调度与产出沉淀日志">
                 <span class="ceo-dot" aria-hidden="true"></span><span class="lbl">CEO</span>
               </a>
@@ -577,13 +654,16 @@
 
     document.querySelectorAll('#mainPill [data-ws]').forEach(btn => {
       btn.onclick = () => {
-        const w = WS_LIST.find(x => x.key === btn.dataset.ws);
+        const w = wsList.find(x => x.key === btn.dataset.ws);
         if (!w) return;
         // 立刻触发滑块弹性移动，不等路由重绘
         document.querySelectorAll('#mainPill .lg-tab').forEach(el => el.classList.toggle('on', el === btn));
         moveThumb(document.getElementById('mainPill'), document.getElementById('mainThumb'), '.lg-tab.on', false);
         location.hash = w.def;
       };
+    });
+    document.querySelectorAll('[data-set-mode]').forEach(btn => {
+      btn.onclick = () => PS.setAppMode(btn.dataset.setMode);
     });
     document.getElementById('dailyTheme').onclick=()=>PS.toggleTheme();
     document.getElementById('cmdkBtn').onclick = () => PS.cmdk();
@@ -599,7 +679,13 @@
       const unread = PS.S.notifications.filter(n => !n.read).length;
       const onlineN = PS.activePlats().filter(p => PS.S.platformStatus[p]?.state === 'ok').length;
       const activeN = PS.activePlats().length;
+      const curM = PS.getAppMode();
       host.insertAdjacentHTML('beforeend', `<div class="lg-menu" role="menu">
+        <div class="rp-lbl">部署模式切换</div>
+        <button type="button" data-menu-mode="full">Full 完整模式 ${curM === 'full' ? '<span class="pill accent" style="margin-left:auto">当前</span>' : ''}</button>
+        <button type="button" data-menu-mode="content">Content 纯内容模式 ${curM === 'content' ? '<span class="pill accent" style="margin-left:auto">当前</span>' : ''}</button>
+        <button type="button" data-menu-mode="ops">OPS 纯运营模式 ${curM === 'ops' ? '<span class="pill accent" style="margin-left:auto">当前</span>' : ''}</button>
+        <div class="rp-sep"></div>
         <div class="rp-lbl">系统与创作者中枢</div>
         <a href="#today">今日执行</a><a href="#wendy">Wendy</a><a href="#business">经营与归因</a>
         <a href="/lite">${PS.icon('spark', 'sm')}简洁版 Lite（普通用户 / 合作演示） <span class="pill good" style="margin-left:auto">4步出片</span></a>
@@ -617,6 +703,10 @@
         <button type="button" id="themeToggleMenu">◐ 切换深浅外观</button>
       </div>`);
       PS.localizeDom?.(host);
+      host.querySelectorAll('[data-menu-mode]').forEach(b => b.onclick = () => {
+        host.querySelector('.lg-menu')?.remove();
+        PS.setAppMode(b.dataset.menuMode);
+      });
       host.querySelector('#langToggleMenu').onclick = () => { host.querySelector('.lg-menu')?.remove(); PS.toggleLang?.(); };
       host.querySelector('#themeToggleMenu').onclick = () => { host.querySelector('.lg-menu')?.remove(); PS.toggleTheme(); };
       host.querySelector('#openNotifBtn').onclick = () => {
@@ -652,6 +742,22 @@
     if (pubBadge) {
       pubBadge.hidden = !waitN;
       pubBadge.textContent = waitN ? String(waitN) : '';
+    }
+    const hub = PS.S.opsHub;
+    if (hub) {
+      const totNeed = Number(hub.summary?.needsReplyTotal || 0);
+      const opsBadge = document.querySelector('#mainPill [data-badge="ops"]');
+      if (opsBadge) {
+        opsBadge.hidden = !totNeed;
+        opsBadge.textContent = totNeed ? String(totNeed) : '';
+      }
+      for (const p of (hub.platforms || [])) {
+        const b = document.querySelector(`#mainPill [data-badge="ops-${p.id}"]`);
+        if (b) {
+          b.hidden = !p.needsReplyCount;
+          b.textContent = p.needsReplyCount ? String(p.needsReplyCount) : '';
+        }
+      }
     }
     const unread = (PS.S.notifications || []).filter(n => !n.read).length;
     const bellBadge = document.getElementById('bellBadge');
@@ -869,7 +975,9 @@
       if (Array.isArray(b.workflows)) PS.S.workflows = b.workflows;
       if (Array.isArray(b.inbox)) PS.S.inbox = b.inbox;
       if (b.cliAdapters) PS.S.cliAdapters = b.cliAdapters;
+      if (b.appMode) PS.S.appMode = b.appMode;
       if (b.opsOverview) PS.S.opsOverview = b.opsOverview;
+      if (b.opsHub) PS.S.opsHub = b.opsHub;
       if (b.proactive) PS.S.proactive = b.proactive;
       PS.S.needsOnboarding = !!b.needsOnboarding;
       PS.lastSyncError = '';
@@ -1243,17 +1351,28 @@
 
   PS.boot = async function () {
     window.addEventListener('hashchange', PS.route);
-    if (!location.hash || location.hash === '#home') history.replaceState(null,'','#today');
-    if (['#today','#wendy'].includes(location.hash)) {
+    const pathMode = PS.getAppMode();
+    if (!location.hash || location.hash === '#home') {
+      history.replaceState(null, '', pathMode === 'ops' ? '#ops' : '#today');
+    }
+    if (pathMode !== 'ops' && ['#today', '#wendy'].includes(location.hash)) {
       PS.route();
-      PS.initialSync=PS.syncFromBackend();
+      PS.initialSync = PS.syncFromBackend();
       await PS.initialSync;
+      if (PS.getAppMode() === 'ops') {
+        PS.rebuildChrome();
+        history.replaceState(null, '', '#ops');
+        PS.route();
+      }
     } else {
       await PS.syncFromBackend();
+      if (PS.getAppMode() === 'ops' && ['#today', '#home', ''].includes(location.hash)) {
+        history.replaceState(null, '', '#ops');
+      }
       PS.route();
     }
     PS.connectLiveEvents();
-    if (PS.S.needsOnboarding && !['#today','#wendy','#business'].includes(location.hash)) {
+    if (PS.S.needsOnboarding && PS.getAppMode() !== 'ops' && !['#today', '#wendy', '#business'].includes(location.hash)) {
       setTimeout(() => PS.openOnboarding(), 180);
     }
   };

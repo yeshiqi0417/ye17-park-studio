@@ -536,16 +536,18 @@ class ProactiveWatcher:
         while not self._stop.is_set():
             try:
                 cfg = config.load_config()
+                app_mode = config.resolve_app_mode(cfg)
                 if cfg.get("proactiveEnabled", True):
-                    if cfg.get("watchEnabled", True):
+                    if app_mode != "ops" and cfg.get("watchEnabled", True):
                         scan_watch_folder_once(self._conn, cfg, stability_tracker=self._stability)
                     sig_interval = max(60, int(cfg.get("signalPollSec") or 900))
                     now_m = time.monotonic()
                     if self._last_signal_mono == 0.0 or (now_m - self._last_signal_mono) >= sig_interval:
-                        scan_signals_once(self._conn, cfg)
-                        # 每日自动巡检已追踪的对标与老师账号（非静默且超 20 小时自动同步；不强拉离线 Chrome）
+                        if app_mode != "ops":
+                            scan_signals_once(self._conn, cfg)
+                        # 每日自动巡检已追踪的对标与老师账号（纯运营模式跳过视频对标转写，聚焦评论与私信）
                         try:
-                            if not is_quiet_hours(cfg):
+                            if app_mode != "ops" and not is_quiet_hours(cfg):
                                 bm_res = asyncio.run(
                                     benchmarks.sync_due_benchmark_accounts(
                                         self._conn,
