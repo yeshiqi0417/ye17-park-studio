@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "park-studio"
-version = "0.7.0"
+version = "0.8.0"
 description = "Park Studio — 开源本地 Agent-First 内容生产线与多平台运营中控（中控、选题、剪辑、发布、运营、复盘）"
 requires-python = ">=3.11"
 license = { text = "MIT" }

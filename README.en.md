@@ -8,16 +8,21 @@
 
 [![Python](https://img.shields.io/badge/python-3.11+-blue.svg)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-local-009688.svg)](https://fastapi.tiangolo.com)
-[![MCP Server](https://img.shields.io/badge/MCP-19%20Tools%20%2B%20SSE-6e40c9.svg)](#agent-first--mcp-live-canvas)
+[![MCP Server](https://img.shields.io/badge/MCP-20%20Tools%20%2B%20SSE-6e40c9.svg)](#agent-first--mcp-live-canvas)
 [![macOS App](https://img.shields.io/badge/macOS-WKWebView%20DMG-111111.svg)](https://github.com/zinan92/park-studio/releases/latest)
-[![Tests](https://img.shields.io/badge/tests-95%20passed-22a06b.svg)](#testing)
+[![Tests](https://img.shields.io/badge/tests-100%20passed-22a06b.svg)](#testing)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**0.7.0 · Today**　Open [Today](http://127.0.0.1:8792/#today) for a 120-minute plan. The [studio](http://127.0.0.1:8792/#dashboard) keeps all six workbenches. The new daily views currently use Chinese labels.
+**0.8.0 · Park Studio Lite (Cloud SaaS + Local Client) & CEO Operating Loop**
 
-Wendy keeps daily decisions and resource estimates. Business tracks consultations and receipted payments by post. Creator confirmation, platform verification and archiving are separate states. Local jobs retain progress after a restart and can retry interrupted processing. Publishing, spending and outreach are never replayed automatically. The configured AI provider may receive inputs. Set `PARK_STUDIO_DEMO=1` only for an isolated demo.
+- **New [Park Studio Lite (`/lite`)](http://127.0.0.1:8792/lite)** — zero-Agent 4-step workflow for everyday creators (live public demo: [`https://xuanti.park-ai-intel.com/lite`](https://xuanti.park-ai-intel.com/lite)):
+  - **Hybrid Cloud AI + Local FFmpeg Editing**: Heavy 4K raw videos stay 100% on the user's disk; local FFmpeg extracts a tiny ~2–3MB MP3 for cloud ASR (supporting both talking-head and silent screen recordings), while rough cutting, subtitle burning, and 3-ratio cover rendering run locally with ¥0 cloud GPU cost.
+  - **4 Steps + Phone QR Handoff**: `1 Viral Teardown → 2 Local Cut → 3 Titles & Covers → 4 Phone QR Handoff` (`/handoff/{token}` mobile receiver page for 1-tap video/cover save & caption copy).
+  - **Standalone Cloud SaaS & White-Label Partners**: Run `park-studio cloud --with-lite --host 0.0.0.0 --port 8793` for accounts, credit ledgers, partner referral revenue splits, and OEM white-labeling; package clients with [`scripts/build-lite-client.sh`](scripts/build-lite-client.sh) (macOS) and [`scripts/install-lite.ps1`](scripts/install-lite.ps1) (Windows).
+- **CEO (Loop Designer) Cockpit & Live SSoT** ([`#ceo`](http://127.0.0.1:8792/#ceo)): Reads authoritative `Wendy.md` & `Loop Design.md` directly from disk with live 4-stage SQLite Chain of Evals, bottleneck diagnosis, `studio_get_ceo_context` MCP tool, and read-only Comment + Profile Bio Boss Radar ([`#ops`](http://127.0.0.1:8792/#ops)).
+- **0.7.0 Daily 120-Minute Focus Plan & Business Ledger** ([`#today`](http://127.0.0.1:8792/#today) / [`#business`](http://127.0.0.1:8792/#business)): Timer-tracked daily focus, external resource trial ROI tracking, verified publish receipts, idempotent payment attribution, and resumable local jobs. Set `PARK_STUDIO_DEMO=1` only for an isolated demo.
 
-[Official Site & Live Demo](https://xuanti.park-ai-intel.com/en/) · [Agent-First & MCP](#agent-first--mcp-live-canvas) · [Screenshots](#screenshots) · [Quick Start](#quick-start) · [Architecture](#architecture) · [Safety Boundaries](#safety-boundaries) · [API Reference](#api-reference) · [For AI Agents](#for-ai-agents)
+[Official Site & Live Demo](https://xuanti.park-ai-intel.com/en/) · [Lite Public Demo](https://xuanti.park-ai-intel.com/lite) · [Agent-First & MCP](#agent-first--mcp-live-canvas) · [Screenshots](#screenshots) · [Quick Start](#quick-start) · [Architecture](#architecture) · [Safety Boundaries](#safety-boundaries) · [API Reference](#api-reference) · [For AI Agents](#for-ai-agents)
 
 </div>
 
@@ -36,7 +41,7 @@ fail Video upload box not found         -> Strict read-back gate marks Failed wi
 fail No published works collected yet   -> Strict zero-fake-data empty states with 1-click Sync button
 ```
 
-Adapters: `mcp (stdio · 19 tools)` · `sse (/api/events)` · `douyin-open-cli (official CLI first)` · `editroom (MCP bridge :47920)` · `proactive-watcher (folder + 24h/72h signals)` · `gemini-api` · `agy` · `claude` · `codex` · `mlx-whisper` · `faster-whisper` · `chrome-cdp (:9333 fallback)`
+Adapters: `mcp (stdio · 20 tools)` · `sse (/api/events)` · `cloud-saas (/cloud/api + /lite)` · `phone-handoff (/handoff/{token})` · `douyin-open-cli` · `editroom (MCP bridge :47920)` · `proactive-watcher` · `gemini-api` · `agy` · `claude` · `codex` · `mlx-whisper` · `faster-whisper` · `chrome-cdp (:9333)`
 
 ---
 
@@ -129,6 +134,19 @@ Open `http://127.0.0.1:8792/` in your browser (click **`EN`** in the top bar for
 
 Download `Park-Studio.dmg` from [Releases](https://github.com/zinan92/park-studio/releases/latest) (or run `bash scripts/build-macos-app.sh` locally), drag **Park Studio.app** to Applications, and launch.
 
+### Option C: Park Studio Lite (Cloud SaaS + Local Client)
+
+```bash
+# Local 4-step Lite client with Phone QR Handoff
+park-studio serve --host 0.0.0.0 --port 8792   # open http://127.0.0.1:8792/lite
+
+# Standalone Cloud SaaS server (auth, credits, white-label partners, public /lite)
+park-studio cloud --with-lite --host 0.0.0.0 --port 8793
+
+# White-label macOS client build (bundles FFmpeg, boots into /lite)
+BRAND_NAME="Park Studio Lite" PARTNER_CODE="PARK" bash scripts/build-lite-client.sh
+```
+
 ### Cross-Mac Cookie Migration
 
 ```bash
@@ -167,7 +185,10 @@ Default local endpoint: `http://127.0.0.1:8792`
 | `POST` | `/api/cut/{id}/proofread` · `/api/cut/{id}/render` | AI ASR typo-only subtitle proofread & rough-cut render (contiguous Hook merge + optional `16:9` pad) |
 | `POST/PATCH` | `/api/publish/{id}/generate-covers` · `/api/publish/{id}/platform-copy` | Studio (`Vision + Codex image_gen`) / 1s local 3-ratio covers, inline platform copy edit, default hashtag presets & auto `文案.txt` export |
 | `POST` | `/api/system/open-folder` | Reveal `final/上传/` package folder in macOS Finder / Linux file manager |
-| `GET` / `POST` | `/api/cli-adapters` · `/api/ops/overview` · `/api/ops/avatar` | Capability-routed official CLI (`douyin-open-cli v1.0.11`), conversion funnel, comment demand clusters & Douyin AI Avatar console |
+| `GET` / `POST` | `/api/ceo` · `/api/ceo/logs` | Live SSoT reader (`Wendy.md` / `Loop Design.md`), 4-stage Chain of Evals & CEO decision log |
+| `GET` / `POST` | `/lite` · `/api/lite/*` · `/handoff/{token}` | 4-step local FFmpeg Lite client, silent/voiced video render, local 3-ratio covers & Phone QR Handoff |
+| `GET` / `POST` | `/cloud/api/*` | Standalone Cloud SaaS (auth, credit ledger, white-label partners, Cloud AI teardown/ASR/packaging) |
+| `GET` / `POST` | `/api/cli-adapters` · `/api/ops/overview` · `/api/ops/avatar` | Capability-routed official CLI, conversion funnel, Comment+Bio Boss Radar & Douyin AI Avatar console |
 | `POST` | `/api/benchmarks/accounts/resolve` · `/api/benchmarks/auto-teardown` | Resolve author from profile/video URL, decode true Douyin publish timestamps & auto-transcribe/teardown new videos (7d delta) |
 | `GET` / `POST` | `/api/inbox` · `/api/proactive/scan` | Background watcher & daily benchmark sync / viral signal scanner with quiet hours |
 | `GET` / `POST` | `/api/editroom/status` · `/api/editroom/install-mcp` | Probe local Editroom MCP (`:47920`) or install Editroom MCP config |
@@ -180,7 +201,7 @@ Default local endpoint: `http://127.0.0.1:8792`
 
 ```bash
 PYTHONPATH=src python3 -m pytest -v
-# ==================== 95 passed ====================
+# ==================== 100 passed ====================
 ```
 
 ---
@@ -205,7 +226,7 @@ Connect via standard **MCP (stdio)** — zero extra dependencies required:
 
 ```yaml
 name: park-studio
-version: 0.7.0
+version: 0.8.0
 protocol: mcp-stdio-jsonrpc-2.0 + http-rest + sse
 api_base_url: http://127.0.0.1:8792
 live_events: GET /api/events
@@ -225,6 +246,7 @@ mcp_tools:
   - studio_get_inbox
   - studio_scan_proactive
   - studio_cli_adapters_status
+  - studio_get_ceo_context
   - studio_daily_brief
   - studio_plan_day
   - studio_record_learning

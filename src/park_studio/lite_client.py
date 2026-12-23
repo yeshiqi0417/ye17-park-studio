@@ -69,7 +69,7 @@ def find_ffmpeg() -> str | None:
             cand = parent / rel
             if cand.is_file():
                 candidates.append(str(cand))
-    for p in ("/Users/wendy/bin/ffmpeg", "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+    for p in (str(Path.home() / "bin" / "ffmpeg"), "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
         candidates.append(p)
     found = shutil.which("ffmpeg")
     if found:

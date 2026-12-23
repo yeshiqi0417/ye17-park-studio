@@ -38,7 +38,7 @@ find "$APP/Contents/Resources/backend" -name "__pycache__" -type d -exec rm -rf 
 
 if [[ "$BUNDLE_FFMPEG" == "1" ]]; then
   FF_SRC="$(command -v ffmpeg || true)"
-  [[ -z "$FF_SRC" && -x "/Users/wendy/bin/ffmpeg" ]] && FF_SRC="/Users/wendy/bin/ffmpeg"
+  [[ -z "$FF_SRC" && -x "$HOME/bin/ffmpeg" ]] && FF_SRC="$HOME/bin/ffmpeg"
   if [[ -n "$FF_SRC" && -x "$FF_SRC" ]]; then
     cp "$FF_SRC" "$APP/Contents/Resources/bin/ffmpeg"
     chmod +x "$APP/Contents/Resources/bin/ffmpeg"
