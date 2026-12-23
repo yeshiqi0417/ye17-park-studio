@@ -10,7 +10,7 @@
 [![FastAPI](https://img.shields.io/badge/FastAPI-local-009688.svg)](https://fastapi.tiangolo.com)
 [![MCP Server](https://img.shields.io/badge/MCP-20%20Tools%20%2B%20SSE-6e40c9.svg)](#agent-first--mcp-实时联动)
 [![macOS App](https://img.shields.io/badge/macOS-WKWebView%20DMG-111111.svg)](https://github.com/zinan92/park-studio/releases/latest)
-[![Tests](https://img.shields.io/badge/tests-100%20passed-22a06b.svg)](#验证与测试)
+[![Tests](https://img.shields.io/badge/tests-101%20passed-22a06b.svg)](#验证与测试)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 **0.8.0 · Park Studio Lite（云 SaaS + 本地 Client）+ CEO 经营闭环**
@@ -21,6 +21,7 @@
   - **独立云端 SaaS 与白标能力**：`park-studio cloud --with-lite --host 0.0.0.0 --port 8793` 一键启动云端账号、点数账本、渠道合伙人邀请码分成与白标定制；配套 macOS 白标打包脚本 [`scripts/build-lite-client.sh`](scripts/build-lite-client.sh) 与 Windows 一键安装脚本 [`scripts/install-lite.ps1`](scripts/install-lite.ps1)。
 - **CEO（Loop Designer）驾驶舱与唯一正本（SSoT）**（[`#ceo`](http://127.0.0.1:8792/#ceo)）：右上角常驻 `CEO` 入口，零缓存实时读取外部 `Wendy.md` 与 `Loop Design.md` 唯一正本（配置 `parkOsDir` / `originalOutputDir` / `transcriptDir`），联动本机 SQLite 实时 4 阶 **Chain of Evals** 自动定位唯一核心矛盾；新增 MCP 工具 `studio_get_ceo_context`。
 - **自动获客 · 评论区真老板雷达**（[`#ops`](http://127.0.0.1:8792/#ops)）：只读 CDP 扫描抖音创作者中心评论并同步抓取评论者主页简介与 IP，按 **Who（主页简介 70%）× Signal（评论意向 30%）** 双维分级 `S 真老板 / A 专业 IP / B 中间人 / C 普通口令`（严禁自动群回评论）。
+- **内置 Park 每日 AI 情报 RSS 订阅（零 Obsidian 开箱即看）**：默认接入 [`https://park-ai-intel.com/newsletter/feed.xml`](https://park-ai-intel.com/newsletter/feed.xml) 并本地缓存（15 分钟刷新、断网回退旧缓存），本地有 Obsidian 日报时自动优先本地、缺失期次自动用 RSS 补齐，完整支持深读正文、搞钱与增长亮点置顶及一键加入选题。
 - **0.7.0 每日 120 分钟专注工作台**（[`#today`](http://127.0.0.1:8792/#today) / [`#business`](http://127.0.0.1:8792/#business)）：单主焦点计时、外部资源试做 ROI 评估、发布回执三态核验、支付凭证防重入账、可恢复后台任务与自动剪辑/标题偏好学习。新安装默认零演示数据（仅 `PARK_STUDIO_DEMO=1` 开启演示）。
 
 [官网与在线演示](https://xuanti.park-ai-intel.com/) · [简洁版 Lite 公测](https://xuanti.park-ai-intel.com/lite) · [Agent-First + MCP](#agent-first--mcp-实时联动) · [长什么样](#长什么样) · [核心理念](#核心理念) · [快速开始](#快速开始) · [架构](#架构) · [安全边界](#安全边界) · [API 参考](#api-参考) · [For AI Agents](#for-ai-agents)

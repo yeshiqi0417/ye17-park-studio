@@ -209,7 +209,10 @@
       const listHtml = `
         <div class="src-issue-h">
           <div class="min0">
-            <div class="sub" style="font-size:12px">${iss.latest ? '最新一期' : '往期'}</div>
+            <div class="row" style="gap:6px;align-items:center">
+              <span class="sub" style="font-size:12px">${iss.latest ? '最新一期' : '往期'}</span>
+              ${iss.source === 'rss' ? `<a class="pill info" style="padding:0 6px;font-size:10.5px;text-decoration:none" href="${PS.esc(iss.sourceUrl || 'https://park-ai-intel.com/newsletter')}" target="_blank" rel="noopener">Park RSS ↗</a>` : ''}
+            </div>
             <b class="clip1" style="font-size:15px">${PS.esc(iss.title)}</b>
           </div>
           <select id="srcDay" aria-label="选择期数">

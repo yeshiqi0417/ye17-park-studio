@@ -7,13 +7,20 @@
 from __future__ import annotations
 
 import hashlib
+import html as _html
 import json
+import os
 import re
+import time
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+
+import httpx
 
 from . import config
 
@@ -42,6 +49,10 @@ SITES = (
 
 # 缓存每一天 newsletterItemsPath/<YY-MM-DD> 的 url_key -> Path 索引
 _ORIG_CACHE: dict[tuple[str, float], dict[str, Path]] = {}
+# 缓存远端 RSS AI 日报列表：url -> (fetched_mono, issues_list)
+_RSS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_RSS_TTL_S = 900.0
+DEFAULT_NEWSLETTER_FEED_URL = "https://park-ai-intel.com/newsletter/feed.xml"
 
 
 def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
@@ -285,25 +296,276 @@ def _parse_newsletter_markdown(markdown: str) -> tuple[str, list[dict[str, Any]]
     return title, parts, deep_map
 
 
+class _RSSHTMLToMarkdown(HTMLParser):
+    """将 Park AI 日报 RSS `<description>` HTML 转为与本地 Markdown 一致的格式。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.blocks: list[str] = []
+        self._heading: str | None = None
+        self._h_buf: list[str] = []
+        self._in_li = False
+        self._li_lines: list[str] = []
+        self._li_cur: list[str] = []
+        self._in_p = False
+        self._p_buf: list[str] = []
+        self._link_href: str | None = None
+        self._link_buf: list[str] = []
+
+    def _active_buf(self) -> list[str] | None:
+        if self._link_href is not None:
+            return self._link_buf
+        if self._heading is not None:
+            return self._h_buf
+        if self._in_li:
+            return self._li_cur
+        if self._in_p:
+            return self._p_buf
+        return None
+
+    def _flush_li_line(self) -> None:
+        s = re.sub(r"\s+", " ", "".join(self._li_cur)).strip()
+        if s:
+            self._li_lines.append(s)
+        self._li_cur = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if t in ("h2", "h3"):
+            self._heading = t
+            self._h_buf = []
+        elif t == "li":
+            self._in_li = True
+            self._li_lines = []
+            self._li_cur = []
+        elif t == "p":
+            if self._in_li:
+                self._flush_li_line()
+            else:
+                self._in_p = True
+                self._p_buf = []
+        elif t == "br":
+            if self._in_li:
+                self._flush_li_line()
+            elif self._in_p:
+                self._p_buf.append("\n")
+        elif t in ("strong", "b"):
+            buf = self._active_buf()
+            if buf is not None:
+                buf.append("**")
+        elif t == "a":
+            self._link_href = attr_map.get("href", "").strip()
+            self._link_buf = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "a" and self._link_href is not None:
+            href = self._link_href
+            text = re.sub(r"\s+", " ", "".join(self._link_buf)).strip()
+            self._link_href = None
+            self._link_buf = []
+            buf = self._active_buf()
+            if buf is not None:
+                if href.startswith(("http://", "https://")) and text:
+                    buf.append(f"[{text}]({href})")
+                elif text:
+                    buf.append(text)
+        elif t in ("strong", "b"):
+            buf = self._active_buf()
+            if buf is not None:
+                buf.append("**")
+        elif t in ("h2", "h3") and self._heading == t:
+            txt = re.sub(r"\s+", " ", "".join(self._h_buf)).strip()
+            if txt:
+                prefix = "## " if t == "h2" else "### "
+                self.blocks.append(f"{prefix}{txt}")
+            self._heading = None
+            self._h_buf = []
+        elif t == "p":
+            if self._in_li:
+                self._flush_li_line()
+            elif self._in_p:
+                txt = re.sub(r"[ \t]+", " ", "".join(self._p_buf)).strip()
+                if txt:
+                    self.blocks.append(txt)
+                self._in_p = False
+                self._p_buf = []
+        elif t == "li" and self._in_li:
+            self._flush_li_line()
+            if self._li_lines:
+                first = self._li_lines[0]
+                rest = [f"  {ln}" for ln in self._li_lines[1:]]
+                self.blocks.append("\n".join([f"- {first}", *rest]))
+            self._in_li = False
+            self._li_lines = []
+            self._li_cur = []
+
+    def handle_data(self, data: str) -> None:
+        buf = self._active_buf()
+        if buf is not None:
+            buf.append(data)
+
+
+def _rss_html_to_markdown(raw_html: str) -> str:
+    parser = _RSSHTMLToMarkdown()
+    parser.feed(_html.unescape(raw_html or ""))
+    parser.close()
+    return "\n\n".join(parser.blocks)
+
+
+def _rss_cache_file(url: str) -> Path:
+    digest = hashlib.sha1(url.encode("utf-8")).hexdigest()[:12]
+    d = config.data_dir() / "cache"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f"newsletter_rss_{digest}.xml"
+
+
+def _fetch_rss_feed_xml(url: str, *, ttl_s: float = _RSS_TTL_S) -> str:
+    """拉取并本地缓存远端 RSS XML（离线时优雅回退旧缓存，绝不抛异常阻断页面）。"""
+    if os.environ.get("PARK_STUDIO_DISABLE_RSS") == "1":
+        return ""
+    u = (url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return ""
+    cache_path = _rss_cache_file(u)
+    now_s = time.time()
+    if cache_path.is_file():
+        try:
+            age = now_s - cache_path.stat().st_mtime
+            if age < ttl_s:
+                return cache_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            pass
+
+    xml_text = ""
+    for trust_env in (False, True):
+        try:
+            with httpx.Client(timeout=10.0, follow_redirects=True, trust_env=trust_env) as client:
+                resp = client.get(u, headers={"User-Agent": "ParkStudio/0.8 (+https://github.com/zinan92/park-studio)"})
+                if resp.status_code == 200 and "<rss" in resp.text[:400].lower():
+                    xml_text = resp.text
+                    break
+        except Exception:
+            continue
+
+    if xml_text:
+        try:
+            cache_path.write_text(xml_text, encoding="utf-8")
+        except OSError:
+            pass
+        return xml_text
+
+    if cache_path.is_file():
+        try:
+            return cache_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            pass
+    return ""
+
+
+def _parse_rss_feed_issues(xml_text: str, feed_url: str, *, limit: int = 90) -> list[dict[str, Any]]:
+    """解析标准 RSS 2.0 XML（兼容 Park 每日 AI 情报全文 RSS）。"""
+    if not xml_text or not xml_text.strip():
+        return []
+    start = xml_text.find("<?xml")
+    if start < 0:
+        start = xml_text.find("<rss")
+    raw = xml_text[start:] if start >= 0 else xml_text
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return []
+
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in root.findall("./channel/item"):
+        title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        pub_date = (item.findtext("pubDate") or "").strip()
+        desc = (
+            item.findtext("{http://purl.org/rss/1.0/modules/content/}encoded")
+            or item.findtext("description")
+            or ""
+        )
+        day = _daily_day(title) or _daily_day(link)
+        if not day and pub_date:
+            try:
+                from email.utils import parsedate_to_datetime
+                day = parsedate_to_datetime(pub_date).strftime("%Y-%m-%d")
+            except Exception:
+                day = None
+        if not day or day in seen:
+            continue
+        seen.add(day)
+        md = _rss_html_to_markdown(desc)
+        if "## 快讯" not in md and "## 视频更新" not in md and title:
+            plain = re.sub(r"<[^>]+>", " ", _html.unescape(desc or ""))
+            plain = re.sub(r"\s+", " ", plain).strip()
+            md = f"## 快讯\n### RSS\n- **RSS** | [{title}]({link or feed_url})\n  {plain[:300]}"
+        full_md = f"# {title or f'每日 AI 情报 · {day}'}\n\n{md}".strip()
+        out.append({
+            "day": day,
+            "date": day,
+            "source": "rss",
+            "path": None,
+            "file": feed_url,
+            "url": link or feed_url,
+            "title": title or f"每日 AI 情报 · {day}",
+            "markdown": full_md,
+        })
+        if len(out) >= limit:
+            break
+    out.sort(key=lambda x: (x["date"], x["day"]), reverse=True)
+    return out
+
+
+def _list_rss_newsletter_issues(cfg: dict[str, Any], *, limit: int = 90) -> list[dict[str, Any]]:
+    if not cfg.get("newsletterFeedEnabled", True):
+        return []
+    url = str(cfg.get("newsletterFeedUrl") or DEFAULT_NEWSLETTER_FEED_URL).strip()
+    if not url:
+        return []
+    now_m = time.monotonic()
+    hit = _RSS_CACHE.get(url)
+    if hit and (now_m - hit[0]) < _RSS_TTL_S and os.environ.get("PARK_STUDIO_DISABLE_RSS") != "1":
+        return hit[1][:limit]
+    xml_text = _fetch_rss_feed_xml(url)
+    if not xml_text:
+        return []
+    issues = _parse_rss_feed_issues(xml_text, url, limit=max(limit, 90))
+    if issues:
+        _RSS_CACHE[url] = (now_m, issues)
+    return issues[:limit]
+
+
 def list_newsletter_issues(cfg: dict[str, Any] | None = None, limit: int = 90) -> list[dict[str, Any]]:
     cfg = cfg or config.load_config()
     root = Path(str(cfg.get("obsidianPath") or "")).expanduser()
     folder = root / (cfg.get("obsidianFolders") or {}).get("newsletter", "006_ai daily newsletter")
-    if not folder.is_dir():
-        return []
-    found: list[tuple[str, str, Path]] = []
-    for p in folder.iterdir():
-        if not p.is_file() or p.suffix.lower() != ".md" or p.name.startswith("."):
-            continue
-        key = _issue_key(p)
-        if not key:
-            continue
-        found.append((_daily_day(p.name) or "", key, p))
-    found.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    return [
-        {"day": key, "date": day, "path": p, "file": str(p.relative_to(root))}
-        for day, key, p in found[:limit]
-    ]
+    merged: dict[str, dict[str, Any]] = {}
+    if folder.is_dir():
+        for p in folder.iterdir():
+            if not p.is_file() or p.suffix.lower() != ".md" or p.name.startswith("."):
+                continue
+            key = _issue_key(p)
+            if not key:
+                continue
+            merged[key] = {
+                "day": key,
+                "date": _daily_day(p.name) or "",
+                "source": "local",
+                "path": p,
+                "file": str(p.relative_to(root)),
+                "url": "",
+            }
+
+    for rss_it in _list_rss_newsletter_issues(cfg, limit=limit):
+        if rss_it["day"] not in merged:
+            merged[rss_it["day"]] = rss_it
+
+    ordered = sorted(merged.values(), key=lambda x: (x["date"], x["day"]), reverse=True)
+    return ordered[:limit]
 
 
 _UNVERIFIED_RE = re.compile(r"未经核验|未核验|自述|自报|据称|未披露|未说明比较基期|尚缺.*依据|未公布")
@@ -466,8 +728,11 @@ def parse_newsletter_issue(
         return None
     days = [x["day"] for x in issues]
     picked = next((x for x in issues if x["day"] == day), issues[0])
-    raw_text = picked["path"].read_text(encoding="utf-8", errors="replace")
-    _, body = parse_frontmatter(raw_text)
+    if picked.get("source") == "rss":
+        body = str(picked.get("markdown") or "")
+    else:
+        raw_text = picked["path"].read_text(encoding="utf-8", errors="replace")
+        _, body = parse_frontmatter(raw_text)
     raw_title, raw_parts, deep_map = _parse_newsletter_markdown(body)
 
     items_root_raw = str(cfg.get("newsletterItemsPath") or "").strip()
@@ -529,6 +794,8 @@ def parse_newsletter_issue(
         "latest": picked["day"] == days[0],
         "title": display_title,
         "rawTitle": raw_title,
+        "source": picked.get("source") or "local",
+        "sourceUrl": picked.get("url") or "",
         "file": picked["file"],
         "days": days,
         "total": total_items,
@@ -547,7 +814,10 @@ def read_newsletter_item(day: str | None, item_id: str, *, cfg: dict[str, Any] |
     picked = next((x for x in issues if x["day"] == issue["day"]), None)
     if not picked:
         return None
-    _, body = parse_frontmatter(picked["path"].read_text(encoding="utf-8", errors="replace"))
+    if picked.get("source") == "rss":
+        body = str(picked.get("markdown") or "")
+    else:
+        _, body = parse_frontmatter(picked["path"].read_text(encoding="utf-8", errors="replace"))
     _, _, deep_map = _parse_newsletter_markdown(body)
     items_root_raw = str(cfg.get("newsletterItemsPath") or "").strip()
     items_root = Path(items_root_raw).expanduser() if items_root_raw else None
@@ -701,10 +971,26 @@ def scan_bucket(bucket: str, *, limit: int = 20, cfg: dict[str, Any] | None = No
         if "Park OS" in ext:
             return _scan_dir(ext["Park OS"], ext["Park OS"], "Park OS", limit=limit, rel_prefix="Park OS")
         return []
+    if bucket == "newsletter":
+        local_items = _scan_dir(root, root / folders.get("newsletter", "006_ai daily newsletter"), "AI 日报", limit=limit) if root.is_dir() else []
+        if local_items:
+            return local_items
+        rss_issues = _list_rss_newsletter_issues(cfg, limit=limit)
+        return [
+            {
+                "id": f"rss:{x['day']}",
+                "tag": "AI 日报 · RSS",
+                "title": x.get("title") or f"每日 AI 情报 · {x['day']}",
+                "date": x["date"],
+                "file": x.get("url") or x["file"],
+                "words": len(re.sub(r"\s+", "", x.get("markdown") or "")),
+                "excerpt": _excerpt_of(x.get("markdown") or ""),
+                "body": (x.get("markdown") or "")[:20000],
+            }
+            for x in rss_issues
+        ]
     if not root.is_dir():
         return []
-    if bucket == "newsletter":
-        return _scan_dir(root, root / folders.get("newsletter", "006_ai daily newsletter"), "AI 日报", limit=limit)
     if bucket == "saved":
         a = _scan_dir(root, root / folders.get("saved", "002_个人收藏"), "个人收藏", limit=limit)
         b = _scan_dir(root, root / folders.get("clippings", "002_clippings"), "剪藏", limit=limit)

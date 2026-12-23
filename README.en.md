@@ -10,7 +10,7 @@
 [![FastAPI](https://img.shields.io/badge/FastAPI-local-009688.svg)](https://fastapi.tiangolo.com)
 [![MCP Server](https://img.shields.io/badge/MCP-20%20Tools%20%2B%20SSE-6e40c9.svg)](#agent-first--mcp-live-canvas)
 [![macOS App](https://img.shields.io/badge/macOS-WKWebView%20DMG-111111.svg)](https://github.com/zinan92/park-studio/releases/latest)
-[![Tests](https://img.shields.io/badge/tests-100%20passed-22a06b.svg)](#testing)
+[![Tests](https://img.shields.io/badge/tests-101%20passed-22a06b.svg)](#testing)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 **0.8.0 · Park Studio Lite (Cloud SaaS + Local Client) & CEO Operating Loop**
@@ -20,6 +20,7 @@
   - **4 Steps + Phone QR Handoff**: `1 Viral Teardown → 2 Local Cut → 3 Titles & Covers → 4 Phone QR Handoff` (`/handoff/{token}` mobile receiver page for 1-tap video/cover save & caption copy).
   - **Standalone Cloud SaaS & White-Label Partners**: Run `park-studio cloud --with-lite --host 0.0.0.0 --port 8793` for accounts, credit ledgers, partner referral revenue splits, and OEM white-labeling; package clients with [`scripts/build-lite-client.sh`](scripts/build-lite-client.sh) (macOS) and [`scripts/install-lite.ps1`](scripts/install-lite.ps1) (Windows).
 - **CEO (Loop Designer) Cockpit & Live SSoT** ([`#ceo`](http://127.0.0.1:8792/#ceo)): Reads authoritative `Wendy.md` & `Loop Design.md` directly from disk with live 4-stage SQLite Chain of Evals, bottleneck diagnosis, `studio_get_ceo_context` MCP tool, and read-only Comment + Profile Bio Boss Radar ([`#ops`](http://127.0.0.1:8792/#ops)).
+- **Built-in Park AI Daily RSS Feed (Zero-Obsidian Out of the Box)**: Automatically subscribes to [`https://park-ai-intel.com/newsletter/feed.xml`](https://park-ai-intel.com/newsletter/feed.xml) with local caching (15-min TTL + offline fallback) and seamless local-first merge — users without Obsidian still get full daily AI briefs, deep-reads, money/growth highlights, and 1-click `+ Add to Topics`.
 - **0.7.0 Daily 120-Minute Focus Plan & Business Ledger** ([`#today`](http://127.0.0.1:8792/#today) / [`#business`](http://127.0.0.1:8792/#business)): Timer-tracked daily focus, external resource trial ROI tracking, verified publish receipts, idempotent payment attribution, and resumable local jobs. Set `PARK_STUDIO_DEMO=1` only for an isolated demo.
 
 [Official Site & Live Demo](https://xuanti.park-ai-intel.com/en/) · [Lite Public Demo](https://xuanti.park-ai-intel.com/lite) · [Agent-First & MCP](#agent-first--mcp-live-canvas) · [Screenshots](#screenshots) · [Quick Start](#quick-start) · [Architecture](#architecture) · [Safety Boundaries](#safety-boundaries) · [API Reference](#api-reference) · [For AI Agents](#for-ai-agents)

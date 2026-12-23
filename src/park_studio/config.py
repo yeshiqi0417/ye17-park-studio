@@ -66,6 +66,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "externalWritingRoot": "",      # 兼容别名：等价于 originalOutputDir
     "transcriptDir": "",            # 每日对话与转写记录目录（如 ~/Desktop/Park/Transcript）
     "newsletterItemsPath": "",
+    "newsletterFeedUrl": "https://park-ai-intel.com/newsletter/feed.xml",
+    "newsletterFeedEnabled": True,
     "obsidianFolders": {
         "newsletter": "006_ai daily newsletter",
         "saved": "002_个人收藏",

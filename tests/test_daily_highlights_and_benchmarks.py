@@ -213,3 +213,88 @@ def test_douyin_real_publish_date_dom_cleaning_and_incremental_auto_teardown(tmp
     row_old = conn.execute("SELECT mainline FROM benchmark_items WHERE title='半年前置顶老视频'").fetchone()
     assert row_old["mainline"] == ""
     conn.close()
+
+
+def test_ai_daily_rss_feed_fallback_and_local_merge(tmp_path: Path, monkeypatch) -> None:
+    """无本地 Obsidian 时自动拉取 Park 官方 RSS（含快讯/深读/视频更新/搞钱亮点），本地存在同日则本地优先。"""
+    monkeypatch.setenv("PARK_STUDIO_DATA", str(tmp_path / "data"))
+    monkeypatch.delenv("PARK_STUDIO_DISABLE_RSS", raising=False)
+    vault._RSS_CACHE.clear()
+
+    sample_rss = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+<channel>
+  <title>Park 每日 AI 情报</title>
+  <link>https://park-ai-intel.com/newsletter</link>
+  <item>
+    <title>每日 AI 情报 · 2026-12-02</title>
+    <link>https://park-ai-intel.com/newsletter/2026-12-02.html</link>
+    <pubDate>Wed, 02 Dec 2026 09:30:00 +0800</pubDate>
+    <description><![CDATA[<h2>快讯</h2><h3>底层工具</h3>
+<ul>
+<li>
+<p><strong>OpenAI Devs X</strong> | <a target="_blank" rel="noopener" href="https://x.com/OpenAIDevs/status/2127535412822659537">Codex Cloud 新增浏览器操作</a><br />
+  支持私有应用预览与云端验收，团队月收入达到 50 万美元。</p>
+</li>
+</ul>
+<h2>深读</h2>
+<h3><a target="_blank" rel="noopener" href="https://x.com/OpenAIDevs/status/2127535412822659537">Codex Cloud 新增浏览器操作</a></h3>
+<p>第一段深读分析内容。</p>
+<p>第二段深读落地建议。</p>
+<h2>视频更新</h2><h3>YouTube</h3>
+<ul>
+<li><p><strong>a16z YouTube</strong> | <a href="https://www.youtube.com/watch?v=lXkjXSul6yg">Robotics Opportunity</a><br />时长：44:57</p></li>
+</ul>]]></description>
+  </item>
+  <item>
+    <title>每日 AI 情报 · 2026-12-01</title>
+    <link>https://park-ai-intel.com/newsletter/2026-12-01.html</link>
+    <pubDate>Tue, 01 Dec 2026 09:30:00 +0800</pubDate>
+    <description><![CDATA[<h2>快讯</h2><h3>工作流</h3>
+<ul><li><p><strong>Park</strong> | <a href="https://x.com/park/status/999">旧一天测试快讯</a><br />新增粉丝 1.2 万。</p></li></ul>]]></description>
+  </item>
+</channel>
+</rss>"""
+
+    monkeypatch.setattr(vault, "_fetch_rss_feed_xml", lambda url, ttl_s=900.0: sample_rss)
+    cfg = config.save_config({
+        "obsidianPath": str(tmp_path / "missing-obsidian"),
+        "newsletterFeedUrl": "https://park-ai-intel.com/newsletter/feed.xml",
+        "newsletterFeedEnabled": True,
+    })
+
+    # 1. 无本地 Obsidian 时自动走 RSS，快讯 + 视频更新 + 深读 + 搞钱亮点全部就绪
+    iss = vault.parse_newsletter_issue(None, cfg=cfg)
+    assert iss is not None
+    assert iss["source"] == "rss"
+    assert iss["day"] == "2026-12-02"
+    assert iss["days"] == ["2026-12-02", "2026-12-01"]
+    assert iss["total"] == 2
+    assert len(iss["highlights"]) == 1 and iss["highlights"][0]["hasMoney"] is True
+    first_item = iss["parts"][0]["groups"][0]["items"][0]
+    assert first_item["hasDeep"] is True
+
+    detail = vault.read_newsletter_item("2026-12-02", first_item["id"], cfg=cfg)
+    assert detail is not None
+    assert "第一段深读分析内容" in detail["deep"]
+    assert "第二段深读落地建议" in detail["deep"]
+
+    # 2. scan_bucket("newsletter") 无本地目录时也能返回 RSS 期次
+    bucket_rows = vault.scan_bucket("newsletter", cfg=cfg)
+    assert len(bucket_rows) == 2 and bucket_rows[0]["date"] == "2026-12-02"
+
+    # 3. 本地存在同日日报时，本地优先覆盖同日，其余日期由 RSS 补齐
+    obs = tmp_path / "obs"
+    nl_dir = obs / "006_ai daily newsletter"
+    nl_dir.mkdir(parents=True)
+    (nl_dir / "26-12-02.md").write_text(
+        "# AI Daily\n## 快讯\n### 本地分组\n- **Local** | [本地优先条目](https://x.com/local/status/1)\n  本地正文\n",
+        encoding="utf-8",
+    )
+    cfg2 = config.save_config({"obsidianPath": str(obs)})
+    iss_local = vault.parse_newsletter_issue("2026-12-02", cfg=cfg2)
+    assert iss_local is not None and iss_local["source"] == "local"
+    assert iss_local["days"] == ["2026-12-02", "2026-12-01"]
+    iss_prev = vault.parse_newsletter_issue("2026-12-01", cfg=cfg2)
+    assert iss_prev is not None and iss_prev["source"] == "rss"
+    vault._RSS_CACHE.clear()
