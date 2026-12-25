@@ -33,6 +33,11 @@
 
 ---
 
+> [!NOTE]
+> **Ye Shiqi fork `ye17-park-studio`**: this repository is a fork of [zinan92/park-studio](https://github.com/zinan92/park-studio), adapted for the Ye Shiqi (ye17) brand and workflow. `main` mirrors upstream only; all local changes live on the `ye17` branch. Run `sync-upstream.bat` in the repo root to pull upstream updates. The upstream README below is kept as-is.
+
+---
+
 <p align="center"><img src="docs/screenshots/hero.jpg" alt="Park Studio Command Hub & 6 Workbenches" width="920"></p>
 <p align="center"><sub>Park Studio: Local FastAPI + SQLite + Standard MCP Server + SSE Live Canvas — use directly from <code>http://127.0.0.1:8792</code> in your browser or via the lightweight macOS Swift shell.</sub></p>
 

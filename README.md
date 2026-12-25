@@ -34,6 +34,11 @@
 
 ---
 
+> [!NOTE]
+> **叶十七 fork 版 `ye17-park-studio`**：本仓库是 [zinan92/park-studio](https://github.com/zinan92/park-studio) 的 fork，由叶十七（ye17）做品牌化与个人工作流适配。`main` 分支只做上游镜像，本仓库的改动都在 `ye17` 分支；同步上游双击仓库根目录的 `sync-upstream.bat`。以下为上游原版 README，保留不改。
+
+---
+
 <p align="center"><img src="docs/screenshots/hero.jpg" alt="Park Studio 中控大屏与 6 大工作台首屏" width="920"></p>
 <p align="center"><sub>Park Studio：原生本地 FastAPI + SQLite + 标准 MCP Server + SSE 实时联动看板，支持直接从浏览器 <code>localhost:8792</code> 或 macOS 原生桌面壳使用。</sub></p>
 
